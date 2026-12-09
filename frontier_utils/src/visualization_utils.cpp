@@ -233,6 +233,7 @@ void VisualizationUtils::drawFrontiers(visualization_msgs::msg::Marker & marker_
             marker_cells.colors.push_back(point_color);
 
             // Display the top n viewpoints for this cluster (if available)
+            // Only display one point for multiple viewpoints at the same position
             int n = 100;
             for (int k = 0; k < std::min(n, static_cast<int>(cluster.viewpoints_.size())); ++k) {
                 const auto& viewpoint = cluster.viewpoints_[k];
@@ -240,6 +241,16 @@ void VisualizationUtils::drawFrontiers(visualization_msgs::msg::Marker & marker_
                 point.x = viewpoint.pos_[0];
                 point.y = viewpoint.pos_[1];
                 point.z = 0.0;
+                bool point_exists = false;
+                for (const auto& p : marker_viewpoints.points) {
+                    if (p.x == viewpoint.pos_[0] && p.y == viewpoint.pos_[1]) {
+                        point_exists = true;
+                        break;
+                    }
+                }
+                if (point_exists) {
+                    continue;
+                }
                 marker_viewpoints.points.push_back(point);
 
                 std_msgs::msg::ColorRGBA point_color;
@@ -282,6 +293,43 @@ void VisualizationUtils::drawNextViewpoint(visualization_msgs::msg::Marker & mar
     marker_next_viewpoint.color.g = 1.0;
     marker_next_viewpoint.color.b = 0.0;
     marker_next_viewpoint.color.a = 0.5;
+}
+
+void VisualizationUtils::drawViewpoints(visualization_msgs::msg::MarkerArray & marker_array,
+        const std::vector<Eigen::Vector2d> & viewpoints_pos,
+        const std::vector<double> & viewpoints_yaws,
+        const std::vector<double> & color,
+        const std::string & namespace_name) {
+    // marker_array.markers.clear();
+
+    for (size_t i = 0; i < viewpoints_pos.size(); ++i) {
+        visualization_msgs::msg::Marker marker;
+        marker.ns = namespace_name;
+        marker.id = i;
+        marker.type = visualization_msgs::msg::Marker::ARROW;
+        marker.action = visualization_msgs::msg::Marker::ADD;
+        
+        marker.pose.position.x = viewpoints_pos[i].x() - 0.2 * std::cos(viewpoints_yaws[i]);
+        marker.pose.position.y = viewpoints_pos[i].y() - 0.2 * std::sin(viewpoints_yaws[i]);
+        marker.pose.position.z = 0.0;
+        
+        tf2::Quaternion q;
+        q.setRPY(0, 0, viewpoints_yaws[i]);
+        marker.pose.orientation.x = q.x();
+        marker.pose.orientation.y = q.y();
+        marker.pose.orientation.z = q.z();
+        marker.pose.orientation.w = q.w();
+
+        marker.scale.x = 0.4;
+        marker.scale.y = 0.05;
+        marker.scale.z = 0.05;
+        marker.color.r = color[0];
+        marker.color.g = color[1];
+        marker.color.b = color[2];
+        marker.color.a = 0.5;
+        
+        marker_array.markers.push_back(marker);
+    }
 }
 
 void VisualizationUtils::drawBox(visualization_msgs::msg::Marker & marker_box,

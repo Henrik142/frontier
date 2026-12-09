@@ -5,6 +5,7 @@
 #include <std_msgs/msg/float64.hpp>
 #include <nav_msgs/msg/odometry.hpp>
 #include <visualization_msgs/msg/marker.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
 #include <geometry_msgs/msg/vector3_stamped.hpp>
 #include <sstream>
 #include <string>
@@ -60,9 +61,11 @@ private:
     void publishFrontierStatus(const std::list<FrontierCluster> & frontier_clusters,
                                bool empty = false);
     void publishPathplanningStatus(const std::vector<Eigen::Vector2d>& global_path,
-                                   const Eigen::Vector2d& next_pos,
-                                   const double next_yaw,
+                                   const std::vector<Eigen::Vector2d>& global_viewpoints_pos,
+                                   const std::vector<double>& global_viewpoints_yaws,
                                    const std::vector<Eigen::Vector2d>& refined_path,
+                                   const std::vector<Eigen::Vector2d>& refined_viewpoints_pos,
+                                   const std::vector<double>& refined_viewpoints_yaws,
                                    bool empty = false);
     void publishEmptyMarkers();
     double wrapYaw(double yaw);
@@ -88,7 +91,9 @@ private:
 
     // Publishers for log output and rviz visualization
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr publisher_global_path_;
-    rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr publisher_refined_views_;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr publisher_global_viewpoints_;
+    rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr publisher_local_path_;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr publisher_refined_viewpoints_;
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr publisher_next_viewpoint_;
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr publisher_frontiers_;
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr publisher_viewpoints_;
@@ -157,9 +162,8 @@ private:
     std::vector<int> removed_cluster_ids_;
     Eigen::MatrixXd cost_mat_;
     std::vector<int> tour_;
-    Eigen::Vector2d next_pos_;
-    double next_yaw_;
     std::vector<Eigen::Vector2d> refined_points_;
+    std::vector<double> refined_yaws_;
     double t_data_acquire_,
            t_frontier_update_,
            t_cost_matrix_,

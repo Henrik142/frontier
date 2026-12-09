@@ -1,6 +1,7 @@
 #pragma once
 
 #include <visualization_msgs/msg/marker.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <tf2/LinearMath/Quaternion.h>
@@ -42,6 +43,11 @@ public:
         const Map & map);
     void drawNextViewpoint(visualization_msgs::msg::Marker & marker_next_viewpoint,
         const Eigen::Vector2d & position, const double yaw);
+    void drawViewpoints(visualization_msgs::msg::MarkerArray & marker_array,
+        const std::vector<Eigen::Vector2d> & viewpoints_pos,
+        const std::vector<double> & viewpoints_yaws,
+        const std::vector<double> & color,
+        const std::string & namespace_name = "global_viewpoints");
     void drawBox(visualization_msgs::msg::Marker & marker_box,
         const Eigen::Vector2i& bmin,
         const Eigen::Vector2i& bmax,

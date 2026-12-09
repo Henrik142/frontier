@@ -59,7 +59,9 @@ PathPlanningManager::PathPlanningManager(
 
     // Initialize publishers and subscribers
     publisher_global_path_ = this->create_publisher<visualization_msgs::msg::Marker>("frontier/global_path", 10);
-    publisher_refined_views_ = this->create_publisher<visualization_msgs::msg::Marker>("frontier/refined_views", 10);
+    publisher_global_viewpoints_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("frontier/global_viewpoints", 10);
+    publisher_local_path_ = this->create_publisher<visualization_msgs::msg::Marker>("frontier/local_path", 10);
+    publisher_refined_viewpoints_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("frontier/refined_viewpoints", 10);
     publisher_next_viewpoint_ = this->create_publisher<visualization_msgs::msg::Marker>("frontier/next_viewpoint", 10);
     publisher_frontiers_ = this->create_publisher<visualization_msgs::msg::Marker>("frontier/cells", 10);
     publisher_viewpoints_ = this->create_publisher<visualization_msgs::msg::Marker>("frontier/viewpoints", 10);
@@ -504,9 +506,8 @@ int PathPlanningManager::pathPlanningCallback() {
         removed_cluster_ids_ = removed_cluster_ids;
         cost_mat_ = cost_mat;
         tour_ = tour;
-        next_pos_ = next_pos;
-        next_yaw_ = next_yaw;
         refined_points_ = refined_points;
+        refined_yaws_ = refined_yaws;
 
         t_data_acquire_ = t2_data_acquire - t1_data_acquire;
         t_frontier_update_ = t2_frontier_update - t1_frontier_update;
@@ -747,9 +748,8 @@ void PathPlanningManager::publishRvizAndInfo() {
     std::vector<int> removed_cluster_ids;
     Eigen::MatrixXd cost_mat;
     std::vector<int> tour;
-    Eigen::Vector2d next_pos;
-    double next_yaw;
     std::vector<Eigen::Vector2d> refined_points;
+    std::vector<double> refined_yaws;
     
     double t_data_acquire;
     double t_frontier_update;
@@ -762,9 +762,8 @@ void PathPlanningManager::publishRvizAndInfo() {
         removed_cluster_ids = removed_cluster_ids_;
         cost_mat = cost_mat_;
         tour = tour_;
-        next_pos = next_pos_;
-        next_yaw = next_yaw_;
         refined_points = refined_points_;
+        refined_yaws = refined_yaws_;
 
         t_data_acquire = t_data_acquire_;
         t_frontier_update = t_frontier_update_;
@@ -805,7 +804,6 @@ void PathPlanningManager::publishRvizAndInfo() {
     */
 
     // Global tour
-
     std::ostringstream tour_oss;
     for (size_t i = 0; i < tour.size(); ++i) {
         if (i > 0) tour_oss << ",";
@@ -820,6 +818,8 @@ void PathPlanningManager::publishRvizAndInfo() {
         indexer.push_back(it);
 
     std::vector<Eigen::Vector2d> path;
+    std::vector<Eigen::Vector2d> global_viewpoints_pos;
+    std::vector<double> global_viewpoints_yaws;
     path.push_back(hippo_position_);
     
     for (int i = 0; i < tour.size() - 1; ++i) {
@@ -830,9 +830,23 @@ void PathPlanningManager::publishRvizAndInfo() {
             ++path_iter;
         }
         path.insert(path.end(), path_iter->begin(), path_iter->end());
+        global_viewpoints_pos.push_back(indexer[tour[i]]->viewpoints_[0].robot_pos_);
+        global_viewpoints_yaws.push_back(indexer[tour[i]]->viewpoints_[0].yaw_);
     }
+    global_viewpoints_pos.push_back(indexer[tour.back()]->viewpoints_[0].robot_pos_);
+    global_viewpoints_yaws.push_back(indexer[tour.back()]->viewpoints_[0].yaw_);
 
-    publishPathplanningStatus(path, next_pos, next_yaw, refined_points);
+    // Local path
+    std::vector<Eigen::Vector2d> local_path;
+    local_path.push_back(hippo_position_);
+    local_path.insert(local_path.end(), refined_points.begin(), refined_points.end());
+
+    publishPathplanningStatus(path,
+                              global_viewpoints_pos,
+                              global_viewpoints_yaws,
+                              local_path,
+                              refined_points,
+                              refined_yaws);
 
     // Update times
 
@@ -904,45 +918,88 @@ void PathPlanningManager::publishFrontierStatus(const std::list<FrontierCluster>
 }
 
 void PathPlanningManager::publishPathplanningStatus(const std::vector<Eigen::Vector2d>& global_path,
-                                                    const Eigen::Vector2d& next_pos,
-                                                    const double next_yaw,
+                                                    const std::vector<Eigen::Vector2d>& global_viewpoints_pos,
+                                                    const std::vector<double>& global_viewpoints_yaws,
                                                     const std::vector<Eigen::Vector2d>& refined_path,
+                                                    const std::vector<Eigen::Vector2d>& refined_viewpoints_pos,
+                                                    const std::vector<double>& refined_viewpoints_yaws,
                                                     bool empty) {
     // Draw the global path, the robot at the next viewpoint, and the local path in RViz
     visualization_msgs::msg::Marker marker_global_path;
-    visualization_msgs::msg::Marker marker_next_viewpoint;
-    visualization_msgs::msg::Marker marker_refined_views;
+    visualization_msgs::msg::MarkerArray marker_global_viewpoints;
+    visualization_msgs::msg::Marker marker_local_path;
+    visualization_msgs::msg::MarkerArray marker_refined_viewpoints;
 
     marker_global_path.header.frame_id = "map";
     marker_global_path.header.stamp = this->now();
-    marker_next_viewpoint.header = marker_global_path.header;
-    marker_refined_views.header = marker_global_path.header;
+    marker_local_path.header = marker_global_path.header;
+
+    std::vector<double> global_viewpoints_color = {0.0, 0.0, 1.0};
+    std::vector<double> refined_viewpoints_color = {0.0, 1.0, 0.0};  
 
     if (empty) {
         marker_global_path.action = visualization_msgs::msg::Marker::DELETEALL;
-        marker_next_viewpoint.action = visualization_msgs::msg::Marker::DELETEALL;
-        marker_refined_views.action = visualization_msgs::msg::Marker::DELETEALL;
+        marker_local_path.action = visualization_msgs::msg::Marker::DELETEALL;
+
+        visualization_msgs::msg::Marker delete_marker;
+        delete_marker.ns = "global_viewpoints";
+        delete_marker.action = visualization_msgs::msg::Marker::DELETEALL;
+        delete_marker.header.frame_id = "map";
+        delete_marker.header.stamp = this->now();
+        marker_global_viewpoints.markers.push_back(delete_marker);
+
+        visualization_msgs::msg::Marker delete_marker_refined;
+        delete_marker_refined.ns = "refined_viewpoints";
+        delete_marker_refined.action = visualization_msgs::msg::Marker::DELETEALL;
+        delete_marker_refined.header.frame_id = "map";
+        delete_marker_refined.header.stamp = this->now();
+        marker_refined_viewpoints.markers.push_back(delete_marker_refined);
     } else {
         vis_utils_->drawPath(marker_global_path, global_path);
-        vis_utils_->drawNextViewpoint(marker_next_viewpoint, next_pos, next_yaw);
-        vis_utils_->drawPath(marker_refined_views, refined_path);
+        vis_utils_->drawViewpoints(marker_global_viewpoints,
+                                   global_viewpoints_pos,
+                                   global_viewpoints_yaws,
+                                   global_viewpoints_color);
+        for (auto& marker : marker_global_viewpoints.markers) {
+            marker.header.frame_id = "map";
+            marker.header.stamp = this->now();
+        }
+        vis_utils_->drawPath(marker_local_path, refined_path);
+        vis_utils_->drawViewpoints(marker_refined_viewpoints,
+                                   refined_viewpoints_pos,
+                                   refined_viewpoints_yaws,
+                                   refined_viewpoints_color,
+                                   "refined_viewpoints");
+        for (auto& marker : marker_refined_viewpoints.markers) {
+            marker.header.frame_id = "map";
+            marker.header.stamp = this->now();
+        }
     }
 
     publisher_global_path_->publish(marker_global_path);
-    publisher_next_viewpoint_->publish(marker_next_viewpoint);
-    publisher_refined_views_->publish(marker_refined_views);
+    publisher_global_viewpoints_->publish(marker_global_viewpoints);
+    publisher_local_path_->publish(marker_local_path);
+    publisher_refined_viewpoints_->publish(marker_refined_viewpoints);
 }
 
 void PathPlanningManager::publishEmptyMarkers() {
     std::list<FrontierCluster> frontier_clusters;
     std::vector<Eigen::Vector2d> global_path;
-    Eigen::Vector2d next_pos;
-    double next_yaw;
+    std::vector<Eigen::Vector2d> global_viewpoints_pos;
+    std::vector<double> global_viewpoints_yaws;
     std::vector<Eigen::Vector2d> refined_path;
+    std::vector<Eigen::Vector2d> refined_viewpoints_pos;
+    std::vector<double> refined_viewpoints_yaws;
     bool empty = true;
 
     publishFrontierStatus(frontier_clusters, empty);
-    publishPathplanningStatus(global_path, next_pos, next_yaw, refined_path, empty);
+    publishPathplanningStatus(global_path,
+                              global_viewpoints_pos,
+                              global_viewpoints_yaws,
+                              refined_path,
+                              refined_viewpoints_pos,
+                              refined_viewpoints_yaws,
+                              empty);
 }
 
 double PathPlanningManager::wrapYaw(double yaw) {
