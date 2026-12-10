@@ -1,8 +1,9 @@
 /**: # wildcard for the node name
   ros__parameters:
     team:
-      num_robots: 3
+      num_robots: 6
       communication_range: 1.0
+      msg_reliability: 1.0
     fov:
       offset_x: 0.2
       offset_y: 0.0
@@ -41,7 +42,7 @@
       update_rate_ms: 100
       global_tour_greedy: false
       refine_local: true
-      refine_num_clusters: 3
+      refine_num_clusters: 2
       refine_radius: 2.0
       refine_num_viewpoints: 15
       refine_num_viewpoints_first: 30
