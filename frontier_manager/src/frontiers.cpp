@@ -41,6 +41,13 @@ void FrontierFinder::initFrontierFinder(const std::shared_ptr<const Map>& map,
     min_candidate_dist_ = frontier_params.min_candidate_dist;
     min_candidate_yaw_diff_ = frontier_params.min_candidate_yaw_diff;
     min_visib_num_ = frontier_params.min_visib_num;
+    
+    if (candidate_rnum_ > 1) {
+        candidate_dr_ = (candidate_rmax_ - candidate_rmin_) / (candidate_rnum_ - 1);
+    }
+    else {
+        candidate_dr_ = 1000;
+    }
 }
 
 void FrontierFinder::setMap(const std::shared_ptr<const Map>& map) {
@@ -278,8 +285,8 @@ void FrontierFinder::computeClustersToVisit() {
 // Sample viewpoints around cluster's average position, check coverage to the frontier cells
 void FrontierFinder::sampleViewpoints(FrontierCluster& cluster) {
     // Evaluate sample viewpoints on circles, find ones that cover most cells
-    for (double rc = candidate_rmin_, dr = (candidate_rmax_ - candidate_rmin_) / (candidate_rnum_ - 1); 
-       rc <= candidate_rmax_ + 1e-3; rc += dr) {
+    double dr = candidate_dr_;
+    for (double rc = candidate_rmin_; rc <= candidate_rmax_ + 1e-3; rc += dr) {
         for (double phi = -M_PI; phi < M_PI; phi += candidate_dphi_) {
             const Eigen::Vector2d sample_pos = cluster.average_pos_ + rc * Eigen::Vector2d(cos(phi), sin(phi));
             

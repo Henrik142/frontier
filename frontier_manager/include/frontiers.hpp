@@ -174,6 +174,9 @@ private:
 
     // Minimum and maximum radius/distance of sampled viewpoints from cluster centroid
     double candidate_rmax_, candidate_rmin_;
+    
+    // Radial increment between sampled viewpoints from the cluster centroid
+    double candidate_dr_;
 
     // Minimum distance and yaw difference for candidate viewpoints
     double min_candidate_dist_, min_candidate_yaw_diff_;
