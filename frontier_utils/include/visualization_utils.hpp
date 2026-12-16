@@ -64,6 +64,10 @@ public:
     void highlightCells(visualization_msgs::msg::Marker & marker_cells,
                         const std::vector<int> & cell_adrs,
                         const Map & map);
+    void drawPositions(visualization_msgs::msg::Marker & marker_positions,
+        const std::vector<Eigen::Vector2d> & positions,
+        const double scale,
+        const std::vector<double> & color);
         
 private:
     void createFOVMarkers(visualization_msgs::msg::Marker& marker_fov, 

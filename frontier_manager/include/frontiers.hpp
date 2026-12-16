@@ -36,8 +36,12 @@ struct FrontierCluster {
     int id_;
 
     // Path and cost from this cluster to other clusters
-    std::list<std::vector<Eigen::Vector2d>> paths_;
-    std::list<double> costs_;
+    std::list<std::vector<Eigen::Vector2d>> paths_to_clusters_;
+    std::list<double> costs_to_clusters_;
+
+    // Path and cost from this cluster to other groups
+    std::list<std::vector<Eigen::Vector2d>> paths_to_groups_;
+    std::list<double> costs_to_groups_;
 };
 
 class FrontierFinder {
@@ -75,17 +79,28 @@ public:
                            const double& max_decay,
                            std::vector<std::vector<Eigen::Vector2d>>& points,
                            std::vector<std::vector<double>>& yaws);
-    //void getPathForTour(const Eigen::Vector2d& pos,
-    //                    const std::vector<int>& frontier_ids,
-    //                    std::vector<Eigen::Vector2d>& path);
-    void getFullCostMatrix(const Eigen::Vector2d& cur_pos,
-                           const Eigen::Vector2d& cur_vel,
-                           const double& cur_yaw,
-                           Eigen::MatrixXd& mat);
-    void updateFrontierCostMatrix();
-
+    
+    void clearPathsFromClusters(const std::vector<int>& removed_groups);
+    void getClusterJobs(std::vector<Eigen::Vector2d>& old_clusters_pos,
+                        std::vector<Eigen::Vector2d>& new_clusters_pos);
+    void applyCostsAndPaths(const int& num_old_groups,
+                            const int& num_new_groups,
+                            const std::vector<double>& costs_oldCl_newCl,
+                            const std::vector<std::vector<Eigen::Vector2d>>& paths_oldCl_newCl,
+                            const std::vector<double>& costs_newCl_newCl,
+                            const std::vector<std::vector<Eigen::Vector2d>>& paths_newCl_newCl,
+                            const std::vector<double>& costs_oldCl_newGr,
+                            const std::vector<std::vector<Eigen::Vector2d>>& paths_oldCl_newGr,
+                            const std::vector<double>& costs_newCl_oldGr,
+                            const std::vector<std::vector<Eigen::Vector2d>>& paths_newCl_oldGr,
+                            const std::vector<double>& costs_newCl_newGr,
+                            const std::vector<std::vector<Eigen::Vector2d>>& paths_newCl_newGr);
+    int getClusterCostSubmatrix(Eigen::MatrixXd& mat);
+    
     std::list<FrontierCluster> getFrontierClusters();
     std::vector<int> getRemovedIds();
+    int getNumOldClusters();
+    int getNumNewClusters();
 
 private:
     void expandFrontier(const Eigen::Vector2i& seed_cell);
@@ -143,6 +158,9 @@ private:
     // 0: not a frontier, 1: frontier
     std::vector<char> frontier_flag_;
 
+    // Stores an iterator to the first newly added frontier cluster in the list of active clusters.
+    // Every cluster before this iterator is considered an old cluster,
+    // and every cluster from this iterator onwards is considered a new cluster.
     std::list<FrontierCluster>::iterator first_new_cluster_;
     
     // List of IDs of removed frontier clusters.

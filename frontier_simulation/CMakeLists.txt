@@ -26,6 +26,8 @@ find_package(tf2_sensor_msgs REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 
+find_package(scalar_field_interfaces REQUIRED)
+
 
 add_library(frontier_simulation STATIC
   src/hippo_visualization.cpp
@@ -88,6 +90,7 @@ ament_target_dependencies(frontier_simulation
   tf2_sensor_msgs
   tf2_geometry_msgs
   sensor_msgs
+  scalar_field_interfaces
 )
 
 target_include_directories(frontier_simulation PUBLIC ${PCL_INCLUDE_DIRS})
@@ -181,5 +184,6 @@ ament_export_dependencies(
   tf2_sensor_msgs
   tf2_geometry_msgs
   sensor_msgs
+  scalar_field_interfaces
 )
 ament_package()

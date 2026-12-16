@@ -57,6 +57,9 @@ PathPlanningManager::PathPlanningManager(
     cb_group_odometry_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     cb_group_publish_rviz_and_info_ = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
 
+    // Create the service client
+    query_client_ = this->create_client<scalar_field_interfaces::srv::QueryScalarFieldBelief>("query_scalar_field_belief");
+
     // Initialize publishers and subscribers
     publisher_global_path_ = this->create_publisher<visualization_msgs::msg::Marker>("frontier/global_path", 10);
     publisher_global_viewpoints_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("frontier/global_viewpoints", 10);
@@ -69,6 +72,9 @@ PathPlanningManager::PathPlanningManager(
     publisher_fov_ = this->create_publisher<visualization_msgs::msg::Marker>("frontier/viewpoints_fov", 10);
     publisher_velocity_ = this->create_publisher<visualization_msgs::msg::Marker>("velocity", 10);
     publisher_string_ = this->create_publisher<std_msgs::msg::String>("frontier/status", 10);
+    publisher_high_var_poses_ = this->create_publisher<visualization_msgs::msg::Marker>("frontier/high_var_poses", 10);
+    publisher_grouped_positions_ = this->create_publisher<visualization_msgs::msg::Marker>("frontier/grouped_positions", 10);
+
     publisher_pos_target_ = this->create_publisher<geometry_msgs::msg::Vector3Stamped>("frontier/next_pos", 10);
     publisher_yaw_target_ = this->create_publisher<std_msgs::msg::Float64>("frontier/next_yaw", 10);
 
@@ -105,6 +111,14 @@ PathPlanningManager::PathPlanningManager(
         std::chrono::milliseconds(static_cast<int>(0.5 * update_rate_ms_)),
         std::bind(&PathPlanningManager::publishRvizAndInfo, this),
         cb_group_publish_rviz_and_info_);
+
+    // Create timer for querying the scalar field
+    if (consider_field_) {
+        query_scalar_field_timer_ = this->create_wall_timer(
+            std::chrono::milliseconds(group_update_rate_ms_),
+            std::bind(&PathPlanningManager::QueryScalarField, this),
+            cb_group_path_planning_);
+    }
 
     RCLCPP_INFO(this->get_logger(), "Node started");
 }
@@ -181,11 +195,17 @@ void PathPlanningManager::initParams() {
     declare_parameter<int>("path_planning.update_rate_ms", 200);
     declare_parameter<bool>("path_planning.global_tour_greedy", true);
     declare_parameter<bool>("path_planning.refine_local", true);
+    declare_parameter<bool>("path_planning.consider_field", true);
     declare_parameter<int>("path_planning.refine_num_clusters", 2);
     declare_parameter<double>("path_planning.refine_radius", 1.0);
     declare_parameter<int>("path_planning.refine_num_viewpoints", 20);
     declare_parameter<int>("path_planning.refine_num_viewpoints_first", 30);
     declare_parameter<double>("path_planning.refine_max_decay", 0.5);
+    declare_parameter<int>("path_planning.group_update_rate_ms", 2000);
+    declare_parameter<double>("path_planning.field_query_res", 0.2);
+    declare_parameter<double>("path_planning.field_query_box_size", 4.0);
+    declare_parameter<double>("path_planning.variance_thresh", 3.0);
+    declare_parameter<double>("path_planning.field_group_radius", 2.0);
     declare_parameter<double>("path_planning.vm", 1.0);
     declare_parameter<double>("path_planning.yd", 0.7);
     declare_parameter<double>("path_planning.w_y", 1.0);
@@ -202,6 +222,8 @@ void PathPlanningManager::initParams() {
     RCLCPP_INFO(get_logger(), "path_planning.global_tour_greedy=%s", global_tour_greedy_ ? "true" : "false");
     refine_local_ = get_parameter("path_planning.refine_local").as_bool();
     RCLCPP_INFO(get_logger(), "path_planning.refine_local=%s", refine_local_ ? "true" : "false");
+    consider_field_ = get_parameter("path_planning.consider_field").as_bool();
+    RCLCPP_INFO(get_logger(), "path_planning.consider_field=%s", consider_field_ ? "true" : "false");
     refine_num_clusters_ = get_parameter("path_planning.refine_num_clusters").as_int();
     RCLCPP_INFO(get_logger(), "path_planning.refine_num_clusters=%d", refine_num_clusters_);
     refine_radius_ = get_parameter("path_planning.refine_radius").as_double();
@@ -212,6 +234,16 @@ void PathPlanningManager::initParams() {
     RCLCPP_INFO(get_logger(), "path_planning.refine_num_viewpoints_first=%d", refine_num_viewpoints_first_);
     refine_max_decay_ = get_parameter("path_planning.refine_max_decay").as_double();
     RCLCPP_INFO(get_logger(), "path_planning.refine_max_decay=%f", refine_max_decay_);
+    group_update_rate_ms_ = get_parameter("path_planning.group_update_rate_ms").as_int();
+    RCLCPP_INFO(get_logger(), "path_planning.group_update_rate_ms=%d", group_update_rate_ms_);
+    field_query_res_ = get_parameter("path_planning.field_query_res").as_double();
+    RCLCPP_INFO(get_logger(), "path_planning.field_query_res=%f", field_query_res_);
+    field_query_box_size_ = get_parameter("path_planning.field_query_box_size").as_double();
+    RCLCPP_INFO(get_logger(), "path_planning.field_query_box_size=%f", field_query_box_size_);
+    variance_thresh_ = get_parameter("path_planning.variance_thresh").as_double();
+    RCLCPP_INFO(get_logger(), "path_planning.variance_thresh=%f", variance_thresh_);
+    field_group_radius_ = get_parameter("path_planning.field_group_radius").as_double();
+    RCLCPP_INFO(get_logger(), "path_planning.field_group_radius=%f", field_group_radius_);
     vm_ = get_parameter("path_planning.vm").as_double();
     RCLCPP_INFO(get_logger(), "path_planning.vm=%f", vm_);
     yd_ = get_parameter("path_planning.yd").as_double();
@@ -334,8 +366,6 @@ int PathPlanningManager::pathPlanningCallback() {
     std::vector<Eigen::Vector2i> bmin, bmax;
     most_recent_map_->getChunksFreeAdrs(chunks_free_adrs);
     most_recent_map_->getChunkBoxes(bmin, bmax);
-    RCLCPP_INFO(this->get_logger(), "Chunks free addresses: %zu", chunks_free_adrs.size());
-    RCLCPP_INFO(this->get_logger(), "Chunk boxes: %zu", bmin.size());
 
     // find frontiers, sample viewpoints
     frontier_finder_->findFrontiers();
@@ -347,16 +377,6 @@ int PathPlanningManager::pathPlanningCallback() {
         return NO_FRONTIER;
     }
 
-    std::vector<int> removed_cluster_ids = frontier_finder_->getRemovedIds();
-    std::string removed_info = "Removed frontier cluster IDs: ";
-    for (int removed_id : removed_cluster_ids) {
-        std::ostringstream oss;
-        oss << removed_id;
-        if (removed_id != removed_cluster_ids.back()) oss << ",";
-        removed_info += oss.str();
-    }
-    RCLCPP_INFO(this->get_logger(), "%s", removed_info.c_str());
-
     double t2_frontier_update = this->now().seconds();
 
     // --------------------------------------------------------------------------------
@@ -365,18 +385,94 @@ int PathPlanningManager::pathPlanningCallback() {
 
     double t1_cost_matrix = this->now().seconds();
 
-    // Get cost matrix for current state and clusters
-    Eigen::MatrixXd cost_mat;
-    frontier_finder_->updateFrontierCostMatrix();
-    frontier_finder_->getFullCostMatrix(hippo_position, hippo_velocity, hippo_yaw, cost_mat);
+    std::vector<int> removed_cluster_ids = frontier_finder_->getRemovedIds();
 
-    // Make a cluster_indexer to access the frontier list easier at later stages
+    std::string removed_info = "Removed cluster IDs: ";
+    for (int removed_id : removed_cluster_ids) {
+        std::ostringstream oss;
+        oss << removed_id;
+        if (removed_id != removed_cluster_ids.back()) oss << ",";
+        removed_info += oss.str();
+    }
+    RCLCPP_INFO(this->get_logger(), "%s", removed_info.c_str());
+
+    removed_info = "Removed group IDs before clearing paths and costs: ";
+    for (int removed_id : removed_groups_) {
+        std::ostringstream oss;
+        oss << removed_id;
+        if (removed_id != removed_groups_.back()) oss << ",";
+        removed_info += oss.str();
+    }
+    RCLCPP_INFO(this->get_logger(), "%s", removed_info.c_str());
+
+    std::list<FrontierCluster> frontier_clusters_tmp = frontier_finder_->getFrontierClusters();
+    RCLCPP_INFO(this->get_logger(), "Number of frontier clusters (total, old, new): %zu, %d, %d",
+        frontier_clusters_tmp.size(), frontier_finder_->getNumOldClusters(), frontier_finder_->getNumNewClusters());
+    RCLCPP_INFO(this->get_logger(), "Number of groups (total, old, new): %zu, %ld, %ld", groups_.size(),
+        std::distance(groups_.begin(), first_new_group_), std::distance(first_new_group_, groups_.end()));
+    RCLCPP_INFO(this->get_logger(), "The first cluster has %zu paths to groups before path recomputation.",
+        frontier_clusters_tmp.front().paths_to_groups_.size());
+
+    // Clear costs and paths to previously removed targets from the remaining clusters/groups
+    frontier_finder_->clearPathsFromClusters(removed_groups_);
+    
+    RCLCPP_INFO(this->get_logger(), "Cleared outdated costs and paths from clusters.");
+
+    clearPathsFromGroups(removed_cluster_ids);
+
+    RCLCPP_INFO(this->get_logger(), "Cleared outdated costs and paths from groups.");
+
+    // Compute the global paths and costs to/from the clusters, groups,
+    // and the robot's current position
+    std::vector<double> costs_robot_oldCl;
+    std::vector<std::vector<Eigen::Vector2d>> paths_robot_oldCl;
+    std::vector<double> costs_robot_newCl;
+    std::vector<std::vector<Eigen::Vector2d>> paths_robot_newCl;
+    std::vector<double> costs_robot_oldGr;
+    std::vector<std::vector<Eigen::Vector2d>> paths_robot_oldGr;
+    std::vector<double> costs_robot_newGr;
+    std::vector<std::vector<Eigen::Vector2d>> paths_robot_newGr;
+
+    computeGlobalPathsAndCosts(hippo_position,
+                               hippo_velocity,
+                               hippo_yaw,
+                               costs_robot_oldCl, paths_robot_oldCl,
+                               costs_robot_newCl, paths_robot_newCl,
+                               costs_robot_oldGr, paths_robot_oldGr,
+                               costs_robot_newGr, paths_robot_newGr);
+
+    RCLCPP_INFO(this->get_logger(), "Computed global paths and costs.");
+    frontier_clusters_tmp = frontier_finder_->getFrontierClusters();
+    RCLCPP_INFO(this->get_logger(), "The first cluster has %zu paths to groups after path recomputation.",
+        frontier_clusters_tmp.front().paths_to_groups_.size());
+
+    // Get the full cost matrix
+    Eigen::MatrixXd cost_mat;
+    getFullCostMatrix(cost_mat,
+                      costs_robot_oldCl,
+                      costs_robot_newCl,
+                      costs_robot_oldGr,
+                      costs_robot_newGr);
+
+    RCLCPP_INFO(this->get_logger(), "Cost matrix computed.");
+
+    double t2_cost_matrix = this->now().seconds();
+
+    // --------------------------------------------------------------------------------
+
+    // Make a cluster_indexer and group_indexer to access the lists easier at later stages
     std::list<FrontierCluster> frontier_clusters = frontier_finder_->getFrontierClusters();
     std::vector<std::list<FrontierCluster>::iterator> cluster_indexer;
     for (auto it = frontier_clusters.begin(); it != frontier_clusters.end(); ++it)
         cluster_indexer.push_back(it);
 
-    double t2_cost_matrix = this->now().seconds();
+    std::vector<std::list<HighVarGroup>::iterator> group_indexer;
+    for (auto it = groups_.begin(); it != groups_.end(); ++it)
+        group_indexer.push_back(it);
+
+    int num_clusters = frontier_clusters.size();
+
+    first_new_group_ = groups_.end();
 
     // --------------------------------------------------------------------------------
 
@@ -384,7 +480,12 @@ int PathPlanningManager::pathPlanningCallback() {
 
     double t1_global_tour = this->now().seconds();
     
-    // Compute the global tour (i.e. the order in which to visit the clusters)
+    // Compute the global tour (i.e. the order in which to visit the clusters and groups)
+    // The index starts from 0 and covers both clusters and groups.
+    // Wether a specific index corresponds to a cluster or a group can be determined
+    // by comparing the index with the number of clusters.
+    // Indices less than num_clusters correspond to clusters,
+    // while indices greater or equal to num_clusters correspond to groups.
     std::vector<int> tour;
     findGlobalTour(tour, cost_mat);
 
@@ -427,10 +528,6 @@ int PathPlanningManager::pathPlanningCallback() {
 
         // Check if there are enough clusters for refinement to proceed
         if (!refined_ids.empty()) {
-            RCLCPP_INFO(this->get_logger(), "Number of clusters in the refinement is %d",
-                static_cast<int>(refined_ids.size()));
-
-
             // Define vector that specifies the maximum number of viewpoints for each cluster in the
             // refinement
             std::vector<int> refine_num_viewpoints_vec(refined_ids.size(), refine_num_viewpoints_);
@@ -471,10 +568,15 @@ int PathPlanningManager::pathPlanningCallback() {
 
             // TODO: Maybe publish empty refined viewpoints marker
         }
-    } else {        
-        // Simply pick the top viewpoint of the first cluster in the tour
-        next_pos = cluster_indexer[tour.front()]->viewpoints_.front().robot_pos_;
-        next_yaw = cluster_indexer[tour.front()]->viewpoints_.front().yaw_;
+    } else {
+        if (tour.front() < num_clusters) {
+            // Simply pick the top viewpoint of the first cluster in the tour
+            next_pos = cluster_indexer[tour.front()]->viewpoints_.front().robot_pos_;
+            next_yaw = cluster_indexer[tour.front()]->viewpoints_.front().yaw_;
+        } else {
+            next_pos = group_indexer[tour.front() - num_clusters]->center_;
+            next_yaw = 0.0; // Default yaw for group centers
+        }
     }
 
     double t2_local_refine = this->now().seconds();
@@ -482,6 +584,7 @@ int PathPlanningManager::pathPlanningCallback() {
     // --------------------------------------------------------------------------------
 
     // Publish targets for trajectory generation
+    RCLCPP_INFO(this->get_logger(), "Publishing targets.");
 
     // Publish the target position of the next viewpoint
     geometry_msgs::msg::Vector3Stamped target_pos_msg;
@@ -540,13 +643,13 @@ void PathPlanningManager::findGlobalTour(std::vector<int> & tour,
     const int dimension = cost_mat.rows();
     
     if (dimension <= 2) {
-        // Only one cluster available, no need to compute a tour
+        // Only one target available, no need to compute a tour
         tour.push_back(0);
         
     } else if (global_tour_greedy_) {
-        // Find "greedy" global tour that passes all clusters
-        // by first going to the cluster with the lowest cost, then going to the
-        // next cluster that has the lowest cost from the first one, and so on.
+        // Find "greedy" global tour that passes all targets
+        // by first going to the target with the lowest cost, then going to the
+        // next target that has the lowest cost from the first one, and so on.
         tour.push_back(0);
 
         for (int i = 0; i < dimension-1; ++i) {
@@ -680,6 +783,506 @@ void PathPlanningManager::refineLocalTour(const Eigen::Vector2d& cur_pos,
     }
 }
 
+void PathPlanningManager::clearPathsFromGroups(const std::vector<int>& removed_cluster_ids) {
+    if (removed_cluster_ids.empty() && removed_groups_.empty()) {
+        return;
+    }
+    
+    // Delete paths to removed clusters and groups, and corresponding costs
+    for (auto it = groups_.begin(); it != first_new_group_; ++it) {
+        auto cluster_cost_iter = it->costs_to_clusters_.begin();
+        auto cluster_path_iter = it->paths_to_clusters_.begin();
+        int iter_idx = 0;
+        for (int i = 0; i < removed_cluster_ids.size(); ++i) {
+            // Step iterator to the item to be removed
+            while (iter_idx < removed_cluster_ids[i]) {
+                ++cluster_cost_iter;
+                ++cluster_path_iter;
+                ++iter_idx;
+            }
+            cluster_cost_iter = it->costs_to_clusters_.erase(cluster_cost_iter);
+            cluster_path_iter = it->paths_to_clusters_.erase(cluster_path_iter);
+            ++iter_idx;
+        }
+
+        auto group_cost_iter = it->costs_to_groups_.begin();
+        auto group_path_iter = it->paths_to_groups_.begin();
+        int group_iter_idx = 0;
+        for (int i = 0; i < removed_groups_.size(); ++i) {
+            while (group_iter_idx < removed_groups_[i]) {
+                ++group_cost_iter;
+                ++group_path_iter;
+                ++group_iter_idx;
+            }
+            group_cost_iter = it->costs_to_groups_.erase(group_cost_iter);
+            group_path_iter = it->paths_to_groups_.erase(group_path_iter);
+            ++group_iter_idx;
+        }
+    }
+
+    removed_groups_.clear();
+}
+
+void PathPlanningManager::computeGlobalPathsAndCosts(const Eigen::Vector2d& cur_pos,
+                                                     const Eigen::Vector2d& cur_vel,
+                                                     const double& cur_yaw,
+                                                     std::vector<double>& costs_robot_oldCl,
+                                                     std::vector<std::vector<Eigen::Vector2d>>& paths_robot_oldCl,
+                                                     std::vector<double>& costs_robot_newCl,
+                                                     std::vector<std::vector<Eigen::Vector2d>>& paths_robot_newCl,
+                                                     std::vector<double>& costs_robot_oldGr,
+                                                     std::vector<std::vector<Eigen::Vector2d>>& paths_robot_oldGr,
+                                                     std::vector<double>& costs_robot_newGr,
+                                                     std::vector<std::vector<Eigen::Vector2d>>& paths_robot_newGr
+                                                     ) {
+    // Parallel implementation
+
+    // 1) Build the job list
+    std::vector<CostJob> jobs;
+
+    // Get the positions of old and new clusters
+    std::vector<Eigen::Vector2d> old_clusters_pos;
+    std::vector<Eigen::Vector2d> new_clusters_pos;
+    frontier_finder_->getClusterJobs(old_clusters_pos, new_clusters_pos);
+    int num_old_clusters = static_cast<int>(old_clusters_pos.size());
+    int num_new_clusters = static_cast<int>(new_clusters_pos.size());
+
+    RCLCPP_INFO(this->get_logger(), "Number of old clusters: %d, Number of new clusters: %d.", num_old_clusters, num_new_clusters);
+
+    // Get the positions of old and new groups
+    std::vector<Eigen::Vector2d> old_groups_pos;
+    std::vector<Eigen::Vector2d> new_groups_pos;
+    for (auto it = groups_.begin(); it != first_new_group_; ++it) {
+        old_groups_pos.push_back(it->center_);
+    }
+    for (auto it = first_new_group_; it != groups_.end(); ++it) {
+        new_groups_pos.push_back(it->center_);
+    }
+    int num_old_groups = static_cast<int>(old_groups_pos.size());
+    int num_new_groups = static_cast<int>(new_groups_pos.size());
+
+    RCLCPP_INFO(this->get_logger(), "Number of old groups: %d, Number of new groups: %d.", num_old_groups, num_new_groups);
+
+    // 1.1 Old clusters <-> new clusters
+    for (int i = 0; i < num_old_clusters; ++i) {
+        for (int j = 0; j < num_new_clusters; ++j) {
+            CostJob job;
+            job.pos_1 = old_clusters_pos[i];
+            job.pos_2 = new_clusters_pos[j];
+            job.vel_1 = Eigen::Vector2d(0, 0);
+            job.is_self = false;
+            jobs.push_back(job);
+        }
+    }
+
+    // 1.2 New clusters <-> new clusters (including the self entry)
+    for (int i = 0; i < num_new_clusters; ++i) {
+        for (int j = i; j < num_new_clusters; ++j) {
+            CostJob job;
+            job.pos_1 = new_clusters_pos[i];
+            job.pos_2 = new_clusters_pos[j];
+            job.vel_1 = Eigen::Vector2d(0, 0);
+            job.is_self = (i == j);
+            jobs.push_back(job);
+        }
+    }
+
+    // 1.3 Old clusters <-> new groups
+    for (int i = 0; i < num_old_clusters; ++i) {
+        for (int j = 0; j < num_new_groups; ++j) {
+            CostJob job;
+            job.pos_1 = old_clusters_pos[i];
+            job.pos_2 = new_groups_pos[j];
+            job.vel_1 = Eigen::Vector2d(0, 0);
+            job.is_self = false;
+            jobs.push_back(job);
+        }
+    }
+
+    // 1.4 New clusters <-> old groups
+    for (int i = 0; i < num_new_clusters; ++i) {
+        for (int j = 0; j < num_old_groups; ++j) {
+            CostJob job;
+            job.pos_1 = new_clusters_pos[i];
+            job.pos_2 = old_groups_pos[j];
+            job.vel_1 = Eigen::Vector2d(0, 0);
+            job.is_self = false;
+            jobs.push_back(job);
+        }
+    }
+
+    // 1.5 New clusters <-> new groups
+    for (int i = 0; i < num_new_clusters; ++i) {
+        for (int j = 0; j < num_new_groups; ++j) {
+            CostJob job;
+            job.pos_1 = new_clusters_pos[i];
+            job.pos_2 = new_groups_pos[j];
+            job.vel_1 = Eigen::Vector2d(0, 0);
+            job.is_self = false;
+            jobs.push_back(job);
+        }
+    }
+
+    // 1.6 Old groups <-> new groups
+    for (int i = 0; i < num_old_groups; ++i) {
+        for (int j = 0; j < num_new_groups; ++j) {
+            CostJob job;
+            job.pos_1 = old_groups_pos[i];
+            job.pos_2 = new_groups_pos[j];
+            job.vel_1 = Eigen::Vector2d(0, 0);
+            job.is_self = false;
+            jobs.push_back(job);
+        }
+    }
+
+    // 1.7 New groups <-> new groups (including the self entry)
+    for (int i = 0; i < num_new_groups; ++i) {
+        for (int j = i; j < num_new_groups; ++j) {
+            CostJob job;
+            job.pos_1 = new_groups_pos[i];
+            job.pos_2 = new_groups_pos[j];
+            job.vel_1 = Eigen::Vector2d(0, 0);
+            job.is_self = (i == j);
+            jobs.push_back(job);
+        }
+    }
+
+    // 1.8 Robot <-> old clusters
+    for (int i = 0; i < num_old_clusters; ++i) {
+        CostJob job;
+        job.pos_1 = cur_pos;
+        job.pos_2 = old_clusters_pos[i];
+        job.vel_1 = cur_vel;
+        job.is_self = false;
+        jobs.push_back(job);
+    }
+
+    // 1.9 Robot <-> new clusters
+    for (int i = 0; i < num_new_clusters; ++i) {
+        CostJob job;
+        job.pos_1 = cur_pos;
+        job.pos_2 = new_clusters_pos[i];
+        job.vel_1 = cur_vel;
+        job.is_self = false;
+        jobs.push_back(job);
+    }
+
+    // 1.10 Robot <-> old groups
+    for (int i = 0; i < num_old_groups; ++i) {
+        CostJob job;
+        job.pos_1 = cur_pos;
+        job.pos_2 = old_groups_pos[i];
+        job.vel_1 = cur_vel;
+        job.is_self = false;
+        jobs.push_back(job);
+    }
+
+    // 1.11 Robot <-> new groups
+    for (int i = 0; i < num_new_groups; ++i) {
+        CostJob job;
+        job.pos_1 = cur_pos;
+        job.pos_2 = new_groups_pos[i];
+        job.vel_1 = cur_vel;
+        job.is_self = false;
+        jobs.push_back(job);
+    }
+
+    RCLCPP_INFO(this->get_logger(), "Total number of jobs to process: %d.", static_cast<int>(jobs.size()));
+
+    // 2) Compute costs and paths in parallel. Each iteration only reads the
+    //    job's data and writes its own results[i].
+    std::vector<CostResult> results(jobs.size());
+    processJobsParallel(jobs, results);
+
+    RCLCPP_INFO(this->get_logger(), "Jobs processed.");
+
+    // 3) Extract the paths and costs from the results
+    std::vector<double> costs_oldCl_newCl;
+    std::vector<std::vector<Eigen::Vector2d>> paths_oldCl_newCl;
+    std::vector<double> costs_newCl_newCl;
+    std::vector<std::vector<Eigen::Vector2d>> paths_newCl_newCl;
+    std::vector<double> costs_oldCl_newGr;
+    std::vector<std::vector<Eigen::Vector2d>> paths_oldCl_newGr;
+    std::vector<double> costs_newCl_oldGr;
+    std::vector<std::vector<Eigen::Vector2d>> paths_newCl_oldGr;
+    std::vector<double> costs_newCl_newGr;
+    std::vector<std::vector<Eigen::Vector2d>> paths_newCl_newGr;
+    std::vector<double> costs_oldGr_newGr;
+    std::vector<std::vector<Eigen::Vector2d>> paths_oldGr_newGr;
+    std::vector<double> costs_newGr_newGr;
+    std::vector<std::vector<Eigen::Vector2d>> paths_newGr_newGr;
+
+    int result_idx = 0;
+
+    // 3.1 Old clusters <-> new clusters
+    for (int i = 0; i < num_old_clusters; ++i) {
+        for (int j = 0; j < num_new_clusters; ++j) {
+            costs_oldCl_newCl.push_back(results[result_idx].cost);
+            paths_oldCl_newCl.push_back(results[result_idx].path);
+            ++result_idx;
+        }
+    }
+
+    // 3.2 New clusters <-> new clusters (including the self entry)
+    for (int i = 0; i < num_new_clusters; ++i) {
+        for (int j = i; j < num_new_clusters; ++j) {
+            if (jobs[result_idx].is_self) {
+                costs_newCl_newCl.push_back(0.0);
+                paths_newCl_newCl.push_back({});
+            } else {
+                costs_newCl_newCl.push_back(results[result_idx].cost);
+                paths_newCl_newCl.push_back(results[result_idx].path);
+            }
+            ++result_idx;
+        }
+    }
+
+    // 3.3 Old clusters <-> new groups
+    for (int i = 0; i < num_old_clusters; ++i) {
+        for (int j = 0; j < num_new_groups; ++j) {
+            costs_oldCl_newGr.push_back(results[result_idx].cost);
+            paths_oldCl_newGr.push_back(results[result_idx].path);
+            ++result_idx;
+        }
+    }
+
+    // 3.4 New clusters <-> old groups
+    for (int i = 0; i < num_new_clusters; ++i) {
+        for (int j = 0; j < num_old_groups; ++j) {
+            costs_newCl_oldGr.push_back(results[result_idx].cost);
+            paths_newCl_oldGr.push_back(results[result_idx].path);
+            ++result_idx;
+        }
+    }
+
+    // 3.5 New clusters <-> new groups
+    for (int i = 0; i < num_new_clusters; ++i) {
+        for (int j = 0; j < num_new_groups; ++j) {
+            costs_newCl_newGr.push_back(results[result_idx].cost);
+            paths_newCl_newGr.push_back(results[result_idx].path);
+            ++result_idx;
+        }
+    }
+    
+    // 3.6 Old groups <-> new groups
+    for (int i = 0; i < num_old_groups; ++i) {
+        for (int j = 0; j < num_new_groups; ++j) {
+            costs_oldGr_newGr.push_back(results[result_idx].cost);
+            paths_oldGr_newGr.push_back(results[result_idx].path);
+            ++result_idx;
+        }
+    }
+
+    // 3.7 New groups <-> new groups (including the self entry)
+    for (int i = 0; i < num_new_groups; ++i) {
+        for (int j = i; j < num_new_groups; ++j) {
+            if (jobs[result_idx].is_self) {
+                costs_newGr_newGr.push_back(0.0);
+                paths_newGr_newGr.push_back({});
+            } else {
+                costs_newGr_newGr.push_back(results[result_idx].cost);
+                paths_newGr_newGr.push_back(results[result_idx].path);
+            }
+            ++result_idx;
+        }
+    }
+
+    // 3.8 Robot <-> old clusters
+    for (int i = 0; i < num_old_clusters; ++i) {
+        costs_robot_oldCl.push_back(results[result_idx].cost);
+        paths_robot_oldCl.push_back(results[result_idx].path);
+        ++result_idx;
+    }
+    
+    // 3.9 Robot <-> new clusters
+    for (int i = 0; i < num_new_clusters; ++i) {
+        costs_robot_newCl.push_back(results[result_idx].cost);
+        paths_robot_newCl.push_back(results[result_idx].path);
+        ++result_idx;
+    }
+
+    // 1.10 Robot <-> old groups
+    for (int i = 0; i < num_old_groups; ++i) {
+        costs_robot_oldGr.push_back(results[result_idx].cost);
+        paths_robot_oldGr.push_back(results[result_idx].path);
+        ++result_idx;
+    }
+    
+    // 1.11 Robot <-> new groups
+    for (int i = 0; i < num_new_groups; ++i) {
+        costs_robot_newGr.push_back(results[result_idx].cost);
+        paths_robot_newGr.push_back(results[result_idx].path);
+        ++result_idx;
+    }
+
+    RCLCPP_INFO(this->get_logger(), "Number of results extracted: %d", result_idx);
+
+    // 4) Apply the results to the clusters and groups
+
+    // 4.1, 4.2, 4.3.1, 4.4.1, 4.5.1
+    frontier_finder_->applyCostsAndPaths(num_old_groups, num_new_groups,
+                                         costs_oldCl_newCl, paths_oldCl_newCl,
+                                         costs_newCl_newCl, paths_newCl_newCl,
+                                         costs_oldCl_newGr, paths_oldCl_newGr,
+                                         costs_newCl_oldGr, paths_newCl_oldGr,
+                                         costs_newCl_newGr, paths_newCl_newGr);
+
+    RCLCPP_INFO(this->get_logger(), "Applied costs and paths to clusters.");
+
+    // 4.3.2 New groups -> old clusters
+    int i = 0;
+    for (int j = 0; j < num_old_clusters; ++j) {
+        for (auto it1 = first_new_group_; it1 != groups_.end(); ++it1) {
+            it1->costs_to_clusters_.push_back(costs_oldCl_newGr[i]);
+            std::vector<Eigen::Vector2d> path = paths_oldCl_newGr[i];
+            std::reverse(path.begin(), path.end());
+            it1->paths_to_clusters_.push_back(path);
+            ++i;
+        }
+    }
+
+    RCLCPP_INFO(this->get_logger(), "Applied new groups -> old clusters.");
+
+    // 4.4.2 Old groups -> new clusters
+    i = 0;
+    for (int j = 0; j < num_new_clusters; ++j) {
+        for (auto it1 = groups_.begin(); it1 != first_new_group_; ++it1) {
+            it1->costs_to_clusters_.push_back(costs_newCl_oldGr[i]);
+            std::vector<Eigen::Vector2d> path = paths_newCl_oldGr[i];
+            std::reverse(path.begin(), path.end());
+            it1->paths_to_clusters_.push_back(path);
+            ++i;
+        }
+    }
+
+    RCLCPP_INFO(this->get_logger(), "Applied old groups -> new clusters.");
+    
+    // 4.5.2 New groups -> new clusters
+    i = 0;
+    for (int j = 0; j < num_new_clusters; ++j) {
+        for (auto it1 = first_new_group_; it1 != groups_.end(); ++it1) {
+            it1->costs_to_clusters_.push_back(costs_newCl_newGr[i]);
+            std::vector<Eigen::Vector2d> path = paths_newCl_newGr[i];
+            std::reverse(path.begin(), path.end());
+            it1->paths_to_clusters_.push_back(path);
+            ++i;
+        }
+    }
+
+    RCLCPP_INFO(this->get_logger(), "Applied new groups -> new clusters.");
+
+    // 4.6 Old groups <-> new groups
+    i = 0;
+    for (auto it1 = groups_.begin(); it1 != first_new_group_; ++it1) {
+        for (auto it2 = first_new_group_; it2 != groups_.end(); ++it2) {
+            it1->costs_to_groups_.push_back(costs_oldGr_newGr[i]);
+            it2->costs_to_groups_.push_back(costs_oldGr_newGr[i]);
+
+            std::vector<Eigen::Vector2d> path = paths_oldGr_newGr[i];
+            it1->paths_to_groups_.push_back(path);
+            std::reverse(path.begin(), path.end());
+            it2->paths_to_groups_.push_back(path);
+
+            ++i;
+        }
+    }
+    RCLCPP_INFO(this->get_logger(), "Applied old groups <-> new groups.");
+
+    // 4.7 New groups <-> new groups
+    i = 0;
+    for (auto it1 = first_new_group_; it1 != groups_.end(); ++it1) {
+        for (auto it2 = it1; it2 != groups_.end(); ++it2) {
+            it1->costs_to_groups_.push_back(costs_newGr_newGr[i]);
+            std::vector<Eigen::Vector2d> path = paths_newGr_newGr[i];
+            it1->paths_to_groups_.push_back(path);
+            if (it1 != it2) {
+                it2->costs_to_groups_.push_back(costs_newGr_newGr[i]);
+                std::reverse(path.begin(), path.end());
+                it2->paths_to_groups_.push_back(path);
+            }
+            ++i;
+        }
+    }
+    RCLCPP_INFO(this->get_logger(), "Applied new groups <-> new groups.");
+    // 4.8 - 4.11 are processed outside this function
+    RCLCPP_INFO(this->get_logger(), "Results applied.");
+}
+
+void PathPlanningManager::processJobsParallel(const std::vector<CostJob>& jobs, 
+                                              std::vector<CostResult>& results) {
+    // Each thread owns its Astar/RayCaster, destroyed at the end of the region so that
+    // no thread keeps a reference to the map slot afterwards.
+    #pragma omp parallel
+    {
+        Astar astar;
+        astar.init(ViewNode::astar_params_, ViewNode::map_);
+        RayCaster caster;
+        caster.setParams(ViewNode::map_resolution_, ViewNode::map_origin_);
+
+        #pragma omp for schedule(dynamic)
+        for (int i = 0; i < static_cast<int>(jobs.size()); ++i) {
+            if (jobs[i].is_self) continue;
+            results[i].cost = ViewNode::computeCostMod(
+                jobs[i].pos_1, jobs[i].pos_2, jobs[i].vel_1, results[i].path, astar, caster);
+        }
+    }
+}
+
+void PathPlanningManager::getFullCostMatrix(Eigen::MatrixXd& cost_mat,
+                                             const std::vector<double>& costs_robot_oldCl,
+                                             const std::vector<double>& costs_robot_newCl,
+                                             const std::vector<double>& costs_robot_oldGr,
+                                             const std::vector<double>& costs_robot_newGr) {
+    int num_old_clusters = costs_robot_oldCl.size();
+    int num_new_clusters = costs_robot_newCl.size();
+    int num_old_groups = costs_robot_oldGr.size();
+    int num_new_groups = costs_robot_newGr.size();
+
+    int dim = 1 + num_old_clusters + num_new_clusters + num_old_groups + num_new_groups;
+    cost_mat.resize(dim, dim);
+    int group_start_idx = frontier_finder_->getClusterCostSubmatrix(cost_mat);
+
+    // Fill the group-to-group submatrix
+    int i = group_start_idx, j = group_start_idx;
+    for (const HighVarGroup& grp : groups_) {
+      for (const double cs : grp.costs_to_groups_) {
+        cost_mat(i, j++) = cs;
+      }
+      ++i;
+      j = group_start_idx;
+    }
+
+    // Fill the group-to-cluster submatrix
+    i = group_start_idx;
+    j = 1;
+    for (const HighVarGroup& grp : groups_) {
+      for (const double cs : grp.costs_to_clusters_) {
+        cost_mat(i, j++) = cs;
+      }
+      ++i;
+      j = 1;
+    }
+
+    // Fill first column (clusters/groups-to-robot, all zero)
+    cost_mat.leftCols<1>().setZero();
+
+    // Fill first row (robot-to-clusters/groups)
+    i = 0;
+    j = 1;
+    for (const double cs : costs_robot_oldCl) {
+        cost_mat(i, j++) = cs;
+    }
+    for (const double cs : costs_robot_newCl) {
+        cost_mat(i, j++) = cs;
+    }
+    for (const double cs : costs_robot_oldGr) {
+        cost_mat(i, j++) = cs;
+    }
+    for (const double cs : costs_robot_newGr) {
+        cost_mat(i, j++) = cs;
+    }
+}
+
 void PathPlanningManager::odometryCallback(const nav_msgs::msg::Odometry::SharedPtr odometry_msg) {
     // Get position and yaw
     Eigen::Vector2d hippo_position;
@@ -736,6 +1339,195 @@ void PathPlanningManager::odometryCallback(const nav_msgs::msg::Odometry::Shared
     publisher_velocity_->publish(marker_velocity);
 }
 
+void PathPlanningManager::QueryScalarField() {
+    // Get the most recent published map
+    most_recent_map_ = planning_maps_->acquire();
+
+    // Get the current robot position
+    Eigen::Vector2d hippo_position;
+    {
+        std::lock_guard<std::mutex> lock(hippo_state_mutex_);
+        hippo_position = hippo_position_;
+    }
+
+    // Define a request box around the current robot position
+    request_box_min_ = hippo_position - Eigen::Vector2d::Constant(field_query_box_size_ / 2.0);
+    request_box_max_ = hippo_position + Eigen::Vector2d::Constant(field_query_box_size_ / 2.0);
+    most_recent_map_->fitToMap(request_box_min_, request_box_max_);
+
+    // Create the request
+    auto request = std::make_shared<scalar_field_interfaces::srv::QueryScalarFieldBelief::Request>();
+
+    queried_positions_.clear();
+
+    // Fill the request with query poses on a grid within the request box,
+    // but only if the position is free on the inflated OGM
+    rclcpp::Time now = this->now();
+    for (double x = request_box_min_.x(); x <= request_box_max_.x(); x += field_query_res_) {
+        for (double y = request_box_min_.y(); y <= request_box_max_.y(); y += field_query_res_) {
+            Eigen::Vector2d pos(x, y);
+            if (most_recent_map_->getInflatedOccupancy(pos) == Map::FREE) {
+                geometry_msgs::msg::PoseStamped pose;
+                pose.header.frame_id = "map";
+                pose.header.stamp = now;
+                pose.pose.position.x = x;
+                pose.pose.position.y = y;
+                pose.pose.position.z = 0.0;
+                request->queries.push_back(pose);
+                queried_positions_.push_back(pos);
+            }
+        }
+    }
+    
+    // Send synchronous request to ensure it executes in the callback group
+    if (!request->queries.empty()) {
+        if (!query_client_->wait_for_service(std::chrono::seconds(1))) {
+            RCLCPP_ERROR(this->get_logger(), "Service not available");
+            return;
+        }
+        
+        auto future_and_request_id = query_client_->async_send_request(request);
+        auto status = future_and_request_id.future.wait_for(std::chrono::seconds(5));
+        
+        if (status == std::future_status::ready) {
+            HandleQueryResponse(future_and_request_id.future.share());
+        } else {
+            RCLCPP_ERROR(this->get_logger(), "Service call timed out");
+        }
+    }
+}
+
+void PathPlanningManager::HandleQueryResponse(
+    rclcpp::Client<scalar_field_interfaces::srv::QueryScalarFieldBelief>::SharedFuture future) {
+    auto response = future.get();
+    
+    if (!response->success) {
+        RCLCPP_ERROR(this->get_logger(),
+                    "Service failed: %s", response->status_message.c_str());
+        return;
+    }
+
+    removed_groups_.clear();
+    // Remove the groups which overlap with the current request box
+    for (auto it = groups_.begin(); it != groups_.end(); ) {
+        if (haveOverlap(request_box_min_, request_box_max_, it->box_min_, it->box_max_)) {
+            removed_groups_.push_back(it->id_);
+            it = groups_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    std::string removed_info = "Removed group IDs after removing groups: ";
+    for (int removed_id : removed_groups_) {
+        std::ostringstream oss;
+        oss << removed_id;
+        if (removed_id != removed_groups_.back()) oss << ",";
+        removed_info += oss.str();
+    }
+    RCLCPP_INFO(this->get_logger(), "%s", removed_info.c_str());
+
+    int num_removed_groups = static_cast<int>(removed_groups_.size());
+    int num_old_groups = static_cast<int>(groups_.size());
+    
+    // Process results of the request
+    std::vector<double> variances;
+    for (size_t i = 0; i < response->variance.size(); ++i) {
+        // RCLCPP_INFO(this->get_logger(),
+        //             "Query %zu - Mean: %.4f, Variance: %.12f",
+        //             i, response->mean[i], response->variance[i]);
+        variances.push_back(response->variance[i]);
+    }
+
+    // Filter the queried positions based on variance
+    auto min_it = std::min_element(variances.begin(), variances.end());
+    double cutoff = variance_thresh_ * (*min_it);
+
+    std::vector<Eigen::Vector2d> filtered_positions;
+    for (size_t i = 0; i < queried_positions_.size(); ++i) {
+        if (variances[i] > cutoff) {
+            filtered_positions.push_back(queried_positions_[i]);
+        }
+    }
+
+    first_new_group_ = groups_.end();
+
+    if (filtered_positions.empty()) {
+        return;
+    }
+
+    // Group the positions
+    // TODO: Maybe improve the grouping algorithm, similarly to the frontier clustering
+    // TODO: Maybe restrict to groups within the request box instead of considering all groups
+    for (size_t i = 0; i < filtered_positions.size(); ++i) {
+        bool added = false;
+        for (auto& group : groups_) {
+            if ((group.center_ - filtered_positions[i]).norm() < field_group_radius_) {
+                group.points_.push_back(filtered_positions[i]);
+                for (int j = 0; j < 2; j++) {
+                    group.box_min_[j] = std::min(group.box_min_[j], filtered_positions[i][j]);
+                    group.box_max_[j] = std::max(group.box_max_[j], filtered_positions[i][j]);
+                }
+                added = true;
+                break;
+            }
+        }
+
+        if (!added) {
+            HighVarGroup new_group;
+            new_group.center_ = filtered_positions[i];
+            new_group.points_.push_back(filtered_positions[i]);
+            new_group.box_min_ = filtered_positions[i];
+            new_group.box_max_ = filtered_positions[i];
+            if (first_new_group_ == groups_.end()) {
+                first_new_group_ = groups_.insert(groups_.end(), new_group);
+            } else {
+                groups_.insert(groups_.end(), new_group);
+            }
+        }
+    }
+
+    // Reset indices of groups
+    int idx = 0;
+    for (auto& group : groups_) {
+        group.id_ = idx++;
+    }
+
+    std::string id_info = "Group IDs after group processing: ";
+    for (const auto& group : groups_) {
+        std::ostringstream oss;
+        oss << group.id_;
+        if (group.id_ != groups_.back().id_) oss << ",";
+        id_info += oss.str();
+    }
+    RCLCPP_INFO(this->get_logger(), "%s", id_info.c_str());
+
+    int num_new_groups = static_cast<int>(groups_.size()) - num_old_groups;
+
+    RCLCPP_INFO(this->get_logger(), "Group processing completed with %d removed groups, %d old groups, %d new groups",
+        num_removed_groups, num_old_groups, num_new_groups);
+
+    // Visualization
+    visualization_msgs::msg::Marker marker_high_var_poses;
+    marker_high_var_poses.ns = "high_var_poses";
+    marker_high_var_poses.header.frame_id = "map";
+    marker_high_var_poses.header.stamp = this->now();
+    vis_utils_->drawPositions(marker_high_var_poses, filtered_positions, 0.05, {0.0, 1.0, 0.0});
+    publisher_high_var_poses_->publish(marker_high_var_poses);
+
+    std::vector<Eigen::Vector2d> group_centers;
+    for (const auto& group : groups_) {
+        group_centers.push_back(group.center_);
+    }
+
+    visualization_msgs::msg::Marker marker_grouped_positions;
+    marker_grouped_positions.ns = "grouped_positions";
+    marker_grouped_positions.header.frame_id = "map";
+    marker_grouped_positions.header.stamp = this->now();
+    vis_utils_->drawPositions(marker_grouped_positions, group_centers, 0.1, {1.0, 0.0, 0.0});
+    publisher_grouped_positions_->publish(marker_grouped_positions);
+}
+
 void PathPlanningManager::publishRvizAndInfo() {
     if (!path_planning_step_completed_) {
         return;
@@ -773,9 +1565,11 @@ void PathPlanningManager::publishRvizAndInfo() {
     }
 
     // Publish info and visualization
+    // RCLCPP_INFO(this->get_logger(), "Publishing latest frontier and path planning info.");
 
     // Frontier info
 
+    /*
     std::string removed_info = "Removed cluster IDs: ";
     for (int removed_id : removed_cluster_ids) {
         std::ostringstream oss;
@@ -784,26 +1578,29 @@ void PathPlanningManager::publishRvizAndInfo() {
         removed_info += oss.str();
     }
     RCLCPP_INFO(this->get_logger(), "%s", removed_info.c_str());
+    */
 
     publishFrontierStatus(frontier_clusters);
 
     // Cost matrix
 
-    RCLCPP_INFO(this->get_logger(), "Cost matrix is of dimension: [%zux%zu]",
-                cost_mat.rows(), cost_mat.cols());
+    // RCLCPP_INFO(this->get_logger(), "Cost matrix is of dimension: [%zux%zu]",
+    //             cost_mat.rows(), cost_mat.cols());
+
     /*
     for (int i = 0; i < cost_mat.rows(); ++i) {
         std::ostringstream oss;
         for (int j = 0; j < cost_mat.cols(); ++j) {
             if (j > 0) oss << ",";
             oss << cost_mat(i, j);
-        }
+        } 
         std::string result = oss.str();
         RCLCPP_INFO(this->get_logger(), "Row %d: [%s]", i, result.c_str());
     }
     */
 
     // Global tour
+    /*
     std::ostringstream tour_oss;
     for (size_t i = 0; i < tour.size(); ++i) {
         if (i > 0) tour_oss << ",";
@@ -811,7 +1608,9 @@ void PathPlanningManager::publishRvizAndInfo() {
     }
     std::string tour_result = tour_oss.str();
     RCLCPP_INFO(this->get_logger(), "Global tour: [%s]", tour_result.c_str());
+    */
 
+    /*
     // Get the path connecting the viewpoints in the tour
     std::vector<std::list<FrontierCluster>::iterator> indexer;
     for (auto it = frontier_clusters.begin(); it != frontier_clusters.end(); ++it)
@@ -847,6 +1646,7 @@ void PathPlanningManager::publishRvizAndInfo() {
                               local_path,
                               refined_points,
                               refined_yaws);
+    */
 
     // Update times
 
@@ -903,12 +1703,14 @@ void PathPlanningManager::publishFrontierStatus(const std::list<FrontierCluster>
                               *most_recent_map_);
 
         // Publish info about the frontiers
+        /*
         for (const auto & status : frontier_status) {
             auto message = std_msgs::msg::String();
             message.data = status;
             RCLCPP_INFO(this->get_logger(), "Publishing: '%s'", message.data.c_str());
             publisher_string_->publish(message);
         }
+        */
     }
 
     publisher_frontiers_->publish(marker_cells);
@@ -1000,6 +1802,15 @@ void PathPlanningManager::publishEmptyMarkers() {
                               refined_viewpoints_pos,
                               refined_viewpoints_yaws,
                               empty);
+}
+
+bool PathPlanningManager::haveOverlap(const Eigen::Vector2d& bmin1, const Eigen::Vector2d& bmax1,
+                                      const Eigen::Vector2d& bmin2, const Eigen::Vector2d& bmax2) {
+    // Check if two boxes overlap each other
+    for (int i = 0; i < 2; ++i) {
+        if (bmax1[i] < bmin2[i] || bmin1[i] > bmax2[i]) return false;
+    }
+    return true;
 }
 
 double PathPlanningManager::wrapYaw(double yaw) {

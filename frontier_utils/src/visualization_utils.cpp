@@ -197,8 +197,6 @@ void VisualizationUtils::drawFrontiers(visualization_msgs::msg::Marker & marker_
         frontier_str += std::to_string(cluster.cells_.size()) + " cells";
         frontier_str += " at average position (" + std::to_string(cluster.average_pos_.x()) + ", " + std::to_string(cluster.average_pos_.y()) + ") ";
         frontier_str += " with " + std::to_string(cluster.viewpoints_.size()) + " viewpoints. ";
-        frontier_str += " Number of costs: " + std::to_string(cluster.costs_.size());
-        frontier_str += ". Number of paths: " + std::to_string(cluster.paths_.size());
         frontier_status.push_back(frontier_str);
 
         // Populate marker for cluster centroid
@@ -524,6 +522,33 @@ void VisualizationUtils::highlightCells(visualization_msgs::msg::Marker & marker
         point_color.b = 0.0;
         point_color.a = 1.0;
         marker_cells.colors.push_back(point_color);
+    }
+}
+
+void VisualizationUtils::drawPositions(visualization_msgs::msg::Marker & marker_positions,
+        const std::vector<Eigen::Vector2d> & positions,
+        const double scale,
+        const std::vector<double> & color) {
+    marker_positions.id = 0;
+    marker_positions.type = visualization_msgs::msg::Marker::POINTS;
+    marker_positions.action = visualization_msgs::msg::Marker::ADD;
+    marker_positions.scale.x = scale;
+    marker_positions.scale.y = scale;
+    marker_positions.color.a = 1.0;
+
+    for (const auto & pose : positions) {
+        geometry_msgs::msg::Point point;
+        point.x = pose.x();
+        point.y = pose.y();
+        point.z = 0.0;
+        marker_positions.points.push_back(point);
+
+        std_msgs::msg::ColorRGBA point_color;
+        point_color.r = color[0];
+        point_color.g = color[1];
+        point_color.b = color[2];
+        point_color.a = 1.0;
+        marker_positions.colors.push_back(point_color);
     }
 }
 

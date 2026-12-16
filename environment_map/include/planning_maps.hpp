@@ -32,6 +32,12 @@ public:
         return latest;
     };
 
+    std::shared_ptr<const Map> acquire() {
+        std::lock_guard lk(m_);
+        std::shared_ptr<Map> latest = slots_[latest_];
+        return latest;
+    };
+
     std::shared_ptr<const Map> acquire() const {
         std::lock_guard lk(m_);
         return slots_[latest_];

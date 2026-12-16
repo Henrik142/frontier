@@ -80,6 +80,7 @@ public:
   void fitToBox(Eigen::Vector2i& bmin, Eigen::Vector2i& bmax, const Eigen::Vector2i& fitMin,
                 const Eigen::Vector2i& fitMax) const;
   void fitToMap(Eigen::Vector2i& bmin, Eigen::Vector2i& bmax) const;
+  void fitToMap(Eigen::Vector2d& bmin, Eigen::Vector2d& bmax) const;
 
   void inputPointCloud(const pcl::PointCloud<pcl::PointXYZ>& point_cloud, const int& point_num,
                        const Eigen::Vector2d& camera_pos, bool reset_updated_box,

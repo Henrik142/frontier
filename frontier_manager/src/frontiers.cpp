@@ -476,270 +476,161 @@ void FrontierFinder::getViewpointsInfo(const Eigen::Vector2d& cur_pos,
     }
 }
 
-/*
-void FrontierFinder::getPathForTour(const Eigen::Vector2d& pos,
-                                    const std::vector<int>& frontier_ids,
-                                    std::vector<Eigen::Vector2d>& path) {
-    // Make a cluster_indexer to access the frontier list easier
-    std::vector<std::list<FrontierCluster>::iterator> cluster_indexer;
-    for (auto it = clusters_.begin(); it != clusters_.end(); ++it)
-        cluster_indexer.push_back(it);
-
-    // Compute the path from current pos to the first frontier
-    std::vector<Eigen::Vector2d> segment;
-    const auto& first_cluster = *cluster_indexer[frontier_ids[0]];
+void FrontierFinder::clearPathsFromClusters(const std::vector<int>& removed_groups) {
+    if (removed_ids_.empty() && removed_groups.empty()) {
+        return;
+    }
     
-    Eigen::Vector2d target_pos = first_cluster.viewpoints_.front().robot_pos_;
-    
-    ViewNode::searchPath(pos, target_pos, segment);
-    path.insert(path.end(), segment.begin(), segment.end());
-
-    // Get paths of tour passing all clusters
-    for (int i = 0; i < frontier_ids.size() - 1; ++i) {
-        // Move to path to next cluster
-        auto path_iter = cluster_indexer[frontier_ids[i]]->paths_.begin();
-        int next_idx = frontier_ids[i + 1];
-        for (int j = 0; j < next_idx; ++j) {
-            ++path_iter;
+    // Delete paths to removed clusters and groups, and corresponding costs
+    for (auto it = clusters_.begin(); it != first_new_cluster_; ++it) {
+        auto cluster_cost_iter = it->costs_to_clusters_.begin();
+        auto cluster_path_iter = it->paths_to_clusters_.begin();
+        int iter_idx = 0;
+        for (int i = 0; i < removed_ids_.size(); ++i) {
+            // Step iterator to the item to be removed
+            while (iter_idx < removed_ids_[i]) {
+                ++cluster_cost_iter;
+                ++cluster_path_iter;
+                ++iter_idx;
+            }
+            cluster_cost_iter = it->costs_to_clusters_.erase(cluster_cost_iter);
+            cluster_path_iter = it->paths_to_clusters_.erase(cluster_path_iter);
+            // erase() consumed the element at iter_idx, so bump it to stay aligned
+            // with the original (pre-erase) indices used by removed_ids_
+            ++iter_idx;
         }
-        path.insert(path.end(), path_iter->begin(), path_iter->end());
+
+        auto group_cost_iter = it->costs_to_groups_.begin();
+        auto group_path_iter = it->paths_to_groups_.begin();
+        int group_iter_idx = 0;
+        for (int i = 0; i < removed_groups.size(); ++i) {
+            while (group_iter_idx < removed_groups[i]) {
+                ++group_cost_iter;
+                ++group_path_iter;
+                ++group_iter_idx;
+            }
+            group_cost_iter = it->costs_to_groups_.erase(group_cost_iter);
+            group_path_iter = it->paths_to_groups_.erase(group_path_iter);
+            ++group_iter_idx;
+        }
+    }
+    removed_ids_.clear();
+}
+
+void FrontierFinder::getClusterJobs(std::vector<Eigen::Vector2d>& old_clusters_pos,
+                                    std::vector<Eigen::Vector2d>& new_clusters_pos) {
+    // Old clusters
+    for (auto it = clusters_.begin(); it != first_new_cluster_; ++it) {
+        old_clusters_pos.push_back(it->viewpoints_.front().robot_pos_);
+    }
+
+    // New clusters
+    for (auto it = first_new_cluster_; it != clusters_.end(); ++it) {
+        new_clusters_pos.push_back(it->viewpoints_.front().robot_pos_);
     }
 }
-*/
 
-void FrontierFinder::getFullCostMatrix(const Eigen::Vector2d& cur_pos,
-                                       const Eigen::Vector2d& cur_vel,
-                                       const double& cur_yaw,
-                                       Eigen::MatrixXd& mat) {
-    // Use Asymmetric TSP formulation
-    int dimen = clusters_.size();
-    mat.resize(dimen + 1, dimen + 1);
-    
-    // Fill block for clusters
+void FrontierFinder::applyCostsAndPaths(const int& num_old_groups,
+                                        const int& num_new_groups,
+                                        const std::vector<double>& costs_oldCl_newCl,
+                                        const std::vector<std::vector<Eigen::Vector2d>>& paths_oldCl_newCl,
+                                        const std::vector<double>& costs_newCl_newCl,
+                                        const std::vector<std::vector<Eigen::Vector2d>>& paths_newCl_newCl,
+                                        const std::vector<double>& costs_oldCl_newGr,
+                                        const std::vector<std::vector<Eigen::Vector2d>>& paths_oldCl_newGr,
+                                        const std::vector<double>& costs_newCl_oldGr,
+                                        const std::vector<std::vector<Eigen::Vector2d>>& paths_newCl_oldGr,
+                                        const std::vector<double>& costs_newCl_newGr,
+                                        const std::vector<std::vector<Eigen::Vector2d>>& paths_newCl_newGr) {
+    // Store new cluster costs and paths
+
+    // Old clusters <-> new clusters
+    int i = 0;
+    for (auto it1 = clusters_.begin(); it1 != first_new_cluster_; ++it1) {
+        for (auto it2 = first_new_cluster_; it2 != clusters_.end(); ++it2) {
+            it1->costs_to_clusters_.push_back(costs_oldCl_newCl[i]);
+            it2->costs_to_clusters_.push_back(costs_oldCl_newCl[i]);
+
+            std::vector<Eigen::Vector2d> path = paths_oldCl_newCl[i];
+            it1->paths_to_clusters_.push_back(path);
+            std::reverse(path.begin(), path.end());
+            it2->paths_to_clusters_.push_back(path);
+
+            ++i;
+        }
+    }
+
+    // New clusters <-> new clusters
+    i = 0;
+    for (auto it1 = first_new_cluster_; it1 != clusters_.end(); ++it1) {
+        for (auto it2 = it1; it2 != clusters_.end(); ++it2) {
+            it1->costs_to_clusters_.push_back(costs_newCl_newCl[i]);
+            std::vector<Eigen::Vector2d> path = paths_newCl_newCl[i];
+            it1->paths_to_clusters_.push_back(path);
+            if (it1 != it2) {
+                it2->costs_to_clusters_.push_back(costs_newCl_newCl[i]);
+                std::reverse(path.begin(), path.end());
+                it2->paths_to_clusters_.push_back(path);
+            }
+            ++i;
+        }
+    }
+
+    // Old clusters -> new groups
+    i = 0;
+    for (auto it1 = clusters_.begin(); it1 != first_new_cluster_; ++it1) {
+        for (int j = 0; j < num_new_groups; ++j) {
+            it1->costs_to_groups_.push_back(costs_oldCl_newGr[i]);
+            it1->paths_to_groups_.push_back(paths_oldCl_newGr[i]);
+            ++i;
+        }
+    }
+
+    // New clusters -> old groups
+    i = 0;
+    for (auto it1 = first_new_cluster_; it1 != clusters_.end(); ++it1) {
+        for (int j = 0; j < num_old_groups; ++j) {
+            it1->costs_to_groups_.push_back(costs_newCl_oldGr[i]);
+            it1->paths_to_groups_.push_back(paths_newCl_oldGr[i]);
+            ++i;
+        }
+    }
+
+    // New clusters -> new groups
+    i = 0;
+    for (auto it1 = first_new_cluster_; it1 != clusters_.end(); ++it1) {
+        for (int j = 0; j < num_new_groups; ++j) {
+            it1->costs_to_groups_.push_back(costs_newCl_newGr[i]);
+            it1->paths_to_groups_.push_back(paths_newCl_newGr[i]);
+            ++i;
+        }
+    }
+}
+
+int FrontierFinder::getClusterCostSubmatrix(Eigen::MatrixXd& mat) {    
+    // Fill the cluster-to-cluster submatrix
     int i = 1, j = 1;
     for (const FrontierCluster& ftr : clusters_) {
-      for (const double cs : ftr.costs_) {
+      for (const double cs : ftr.costs_to_clusters_) {
         mat(i, j++) = cs;
       }
       ++i;
       j = 1;
     }
 
-    // Fill first column (costs from clusters to current state, all zero)
-    mat.leftCols<1>().setZero();
-
-    // Fill first row (costs from current state to cluster centroids)
-
-    /*
-    // Serial implementation
+    // Fill the cluster-to-group submatrix
+    int group_start_idx = i;
+    i = 1;
+    j = group_start_idx;
     for (const FrontierCluster& ftr : clusters_) {
-      std::vector<Eigen::Vector2d> path;
-
-      Eigen::Vector2d target_pos = ftr.viewpoints_.front().robot_pos_;
-      double cost = ViewNode::computeCost(cur_pos, target_pos, cur_vel, path);
-
-      mat(0, j++) = cost;
-    }
-    */
-
-    // Parallel implementation
-    std::vector<double> results(clusters_.size());
-
-    std::vector<std::list<FrontierCluster>::iterator> cluster_indexer;
-    for (auto it = clusters_.begin(); it != clusters_.end(); ++it)
-        cluster_indexer.push_back(it);
-
-    // Each thread owns its Astar/RayCaster, destroyed at the end of the region so that
-    // no thread keeps a reference to the map slot afterwards.
-    #pragma omp parallel
-    {
-        Astar astar;
-        astar.init(ViewNode::astar_params_, ViewNode::map_);
-        RayCaster caster;
-        caster.setParams(ViewNode::map_resolution_, ViewNode::map_origin_);
-
-        #pragma omp for schedule(dynamic)
-        for (int i = 0; i < clusters_.size(); ++i) {
-            const FrontierCluster& ftr = *cluster_indexer[i];
-            std::vector<Eigen::Vector2d> path;
-            results[i] = ViewNode::computeCostMod(
-                cur_pos, ftr.viewpoints_.front().robot_pos_, cur_vel, path, astar, caster);
-        }
+      for (const double cs : ftr.costs_to_groups_) {
+        mat(i, j++) = cs;
+      }
+      ++i;
+      j = group_start_idx;
     }
 
-    // 3) Apply the results serially, in the original order
-    for (size_t i = 0; i < clusters_.size(); ++i) {
-        mat(0, i + 1) = results[i];
-    }
-}
-
-void FrontierFinder::updateFrontierCostMatrix() {
-    if (!removed_ids_.empty()) {
-        // Delete paths to removed clusters, and corresponding costs
-        for (auto it = clusters_.begin(); it != first_new_cluster_; ++it) {
-            auto cost_iter = it->costs_.begin();
-            auto path_iter = it->paths_.begin();
-            int iter_idx = 0;
-            for (int i = 0; i < removed_ids_.size(); ++i) {
-                // Step iterator to the item to be removed
-                while (iter_idx < removed_ids_[i]) {
-                    ++cost_iter;
-                    ++path_iter;
-                    ++iter_idx;
-                }
-                cost_iter = it->costs_.erase(cost_iter);
-                path_iter = it->paths_.erase(path_iter);
-                // erase() consumed the element at iter_idx, so bump it to stay aligned
-                // with the original (pre-erase) indices used by removed_ids_
-                ++iter_idx;
-            }
-        }
-        removed_ids_.clear();
-    }
-
-    auto updateCost = [this](const std::list<FrontierCluster>::iterator& it1, 
-        const std::list<FrontierCluster>::iterator& it2) {
-        // Search path from old cluster's centroid to new cluster's centroid
-        std::vector<Eigen::Vector2d> path_ij;
-        const auto& cluster_i = *it1;
-        const auto& cluster_j = *it2;
-
-        /*
-        Eigen::Vector2d target_pos_i = cluster_i.average_pos_;
-        Eigen::Vector2d target_pos_j = cluster_j.average_pos_;
-        if (this->getOccupancy(target_pos_i) != Map::FREE) {
-            this->findClosestPosToCentroid(cluster_i, target_pos_i);
-        }
-        if (this->getOccupancy(target_pos_j) != Map::FREE) {
-            this->findClosestPosToCentroid(cluster_j, target_pos_j);
-        }
-
-        // Try to search path using the cluster centroids (or closest cells) first.
-        // If no path is found, try using the top viewpoints instead.
-        double cost_ij = 1000.0;
-        int attempt = 0;
-        Eigen::Vector2d tmp_target_pos_i = target_pos_i;
-        Eigen::Vector2d tmp_target_pos_j = target_pos_j;
-        while (attempt < 4) {
-            if (attempt == 1) {
-                target_pos_i = cluster_i.viewpoints_.front().robot_pos_;
-                target_pos_j = tmp_target_pos_j;
-            } else if (attempt == 2) {
-                target_pos_i = tmp_target_pos_i;
-                target_pos_j = cluster_j.viewpoints_.front().robot_pos_;
-            } else if (attempt == 3) {
-                target_pos_i = cluster_i.viewpoints_.front().robot_pos_;
-                target_pos_j = cluster_j.viewpoints_.front().robot_pos_;
-            }
-            cost_ij = ViewNode::computeCost(
-                target_pos_i, target_pos_j, Eigen::Vector2d(0, 0), path_ij);
-            if (cost_ij < 999.0) break;
-            ++attempt;
-        }
-        */
-
-        Eigen::Vector2d target_pos_i = cluster_i.viewpoints_.front().robot_pos_;
-        Eigen::Vector2d target_pos_j = cluster_j.viewpoints_.front().robot_pos_;
-        double cost_ij = ViewNode::computeCost(
-                target_pos_i, target_pos_j, Eigen::Vector2d(0, 0), path_ij);
-
-        // Insert item for both old and new clusters
-        it1->costs_.push_back(cost_ij);
-        it1->paths_.push_back(path_ij);
-        std::reverse(path_ij.begin(), path_ij.end());
-        it2->costs_.push_back(cost_ij);
-        it2->paths_.push_back(path_ij);
-    };
-
-    /*
-    // Serial implementation
-    // Compute path and cost between old and new clusters
-    for (auto it1 = clusters_.begin(); it1 != first_new_cluster_; ++it1) {
-        for (auto it2 = first_new_cluster_; it2 != clusters_.end(); ++it2) {
-            updateCost(it1, it2);
-        }
-    }
-
-    // Compute path and cost between new clusters
-    for (auto it1 = first_new_cluster_; it1 != clusters_.end(); ++it1) {
-        for (auto it2 = it1; it2 != clusters_.end(); ++it2) {
-            if (it1 == it2) {
-                it1->costs_.push_back(0);
-                it1->paths_.push_back({});
-            } else {
-                updateCost(it1, it2);
-            }
-        }
-    }
-    */
-    
-    
-    // Parallel implementation
-    // 1) Build the job list in the same order as the serial loops, so that the
-    //    per-cluster ordering of costs_/paths_ stays identical.
-    struct CostJob {
-        std::list<FrontierCluster>::iterator it1;
-        std::list<FrontierCluster>::iterator it2;
-        bool is_self;  // it1 == it2: cost 0 and empty path, no search needed
-    };
-    struct CostResult {
-        double cost = 0.0;
-        std::vector<Eigen::Vector2d> path;
-    };
-
-    std::vector<CostJob> jobs;
-
-    // Old clusters <-> new clusters
-    for (auto it1 = clusters_.begin(); it1 != first_new_cluster_; ++it1) {
-        for (auto it2 = first_new_cluster_; it2 != clusters_.end(); ++it2) {
-            jobs.push_back({it1, it2, false});
-        }
-    }
-    // New clusters <-> new clusters (including the self entry)
-    for (auto it1 = first_new_cluster_; it1 != clusters_.end(); ++it1) {
-        for (auto it2 = it1; it2 != clusters_.end(); ++it2) {
-            jobs.push_back({it1, it2, it1 == it2});
-        }
-    }
-
-    // 2) Compute costs and paths in parallel. Each iteration only reads the
-    //    clusters' viewpoints and writes its own results[i].
-    std::vector<CostResult> results(jobs.size());
-
-    // Each thread owns its Astar/RayCaster, destroyed at the end of the region so that
-    // no thread keeps a reference to the map slot afterwards.
-    #pragma omp parallel
-    {
-        Astar astar;
-        astar.init(ViewNode::astar_params_, ViewNode::map_);
-        RayCaster caster;
-        caster.setParams(ViewNode::map_resolution_, ViewNode::map_origin_);
-
-        #pragma omp for schedule(dynamic)
-        for (int i = 0; i < static_cast<int>(jobs.size()); ++i) {
-            if (jobs[i].is_self) continue;
-            const Eigen::Vector2d& target_pos_i = jobs[i].it1->viewpoints_.front().robot_pos_;
-            const Eigen::Vector2d& target_pos_j = jobs[i].it2->viewpoints_.front().robot_pos_;
-            results[i].cost = ViewNode::computeCostMod(
-                target_pos_i, target_pos_j, Eigen::Vector2d(0, 0), results[i].path, astar, caster);
-        }
-    }
-
-    // 3) Apply the results serially, in the original order
-    for (size_t i = 0; i < jobs.size(); ++i) {
-        auto& job = jobs[i];
-        auto& res = results[i];
-        if (job.is_self) {
-            job.it1->costs_.push_back(0);
-            job.it1->paths_.push_back({});
-            continue;
-        }
-        job.it1->costs_.push_back(res.cost);
-        job.it1->paths_.push_back(res.path);
-        std::reverse(res.path.begin(), res.path.end());
-        job.it2->costs_.push_back(res.cost);
-        job.it2->paths_.push_back(res.path);
-    }
+    return group_start_idx;
 }
     
 std::list<FrontierCluster> FrontierFinder::getFrontierClusters() {
@@ -748,6 +639,14 @@ std::list<FrontierCluster> FrontierFinder::getFrontierClusters() {
 
 std::vector<int> FrontierFinder::getRemovedIds() {
     return removed_ids_;
+}
+
+int FrontierFinder::getNumOldClusters() {
+    return std::distance(clusters_.begin(), first_new_cluster_);
+}
+
+int FrontierFinder::getNumNewClusters() {
+    return std::distance(first_new_cluster_, clusters_.end());
 }
 
 // returns only the four direct neighbors (up, down, left, right) of a cell

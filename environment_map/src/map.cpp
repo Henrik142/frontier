@@ -325,6 +325,15 @@ void Map::fitToMap(Eigen::Vector2i& bmin, Eigen::Vector2i& bmax) const {
   fitToBox(bmin, bmax, fitMin, fitMax);
 }
 
+void Map::fitToMap(Eigen::Vector2d& bmin, Eigen::Vector2d& bmax) const {
+  Eigen::Vector2i bmin_id, bmax_id;
+  posToIndex(bmin, bmin_id);
+  posToIndex(bmax, bmax_id);
+  fitToMap(bmin_id, bmax_id);
+  indexToPos(bmin_id, bmin);
+  indexToPos(bmax_id, bmax);
+}
+
 void Map::inputPointCloud(const pcl::PointCloud<pcl::PointXYZ>& point_cloud, const int& point_num,
                           const Eigen::Vector2d& camera_pos, bool reset_updated_box,
                           std::vector<int>& updated_adrs)
