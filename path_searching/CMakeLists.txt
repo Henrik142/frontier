@@ -8,6 +8,8 @@ find_package(OpenMP REQUIRED)
 
 add_library(path_searching STATIC
   src/astar.cpp
+  src/viewpoint_graph.cpp
+  src/target_graph.cpp
 )
 
 target_include_directories(path_searching PUBLIC

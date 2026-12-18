@@ -3,9 +3,8 @@
 #include <Eigen/Eigen>
 #include <queue>
 #include "map.hpp"
-#include "perception_utils.hpp"
 #include "raycast.hpp"
-#include "viewpoint_graph.hpp"
+#include "perception_utils.hpp"
 
 // Viewpoint to cover a frontier cluster
 struct Viewpoint {
@@ -72,14 +71,6 @@ public:
     void findFrontiers();
     void computeClustersToVisit();
     
-    void getViewpointsInfo(const Eigen::Vector2d& cur_pos,
-                           const double& cur_yaw,
-                           const std::vector<int>& ids,
-                           const std::vector<int>& view_num,
-                           const double& max_decay,
-                           std::vector<std::vector<Eigen::Vector2d>>& points,
-                           std::vector<std::vector<double>>& yaws);
-    
     void clearPathsFromClusters(const std::vector<int>& removed_groups);
     void getClusterJobs(std::vector<Eigen::Vector2d>& old_clusters_pos,
                         std::vector<Eigen::Vector2d>& new_clusters_pos);
@@ -96,6 +87,14 @@ public:
                             const std::vector<double>& costs_newCl_newGr,
                             const std::vector<std::vector<Eigen::Vector2d>>& paths_newCl_newGr);
     int getClusterCostSubmatrix(Eigen::MatrixXd& mat);
+
+    void getViewpointsInfo(const Eigen::Vector2d& cur_pos,
+                           const double& cur_yaw,
+                           const std::vector<int>& ids,
+                           const std::vector<int>& view_num,
+                           const double& max_decay,
+                           std::vector<std::vector<Eigen::Vector2d>>& points,
+                           std::vector<std::vector<double>>& yaws);
     
     std::list<FrontierCluster> getFrontierClusters();
     std::vector<int> getRemovedIds();
@@ -138,8 +137,6 @@ private:
     bool getChunksFreeAdrs(std::vector<int>& adrs) const;
     void inflateBox(Eigen::Vector2i& bmin, Eigen::Vector2i& bmax, const Eigen::Vector2d& inflation_size) const;
     void fitToMap(Eigen::Vector2i& bmin, Eigen::Vector2i& bmax) const;
-
-    // void getUpdatedBox(Eigen::Vector2i& bmin, Eigen::Vector2i& bmax, bool reset = false);
     
     // Data
     // List of currently active frontier clusters.

@@ -372,110 +372,6 @@ int FrontierFinder::countVisibleCells(const Eigen::Vector2d& pos, const double& 
     return visib_num;
 }
 
-void FrontierFinder::getViewpointsInfo(const Eigen::Vector2d& cur_pos,
-                                       const double& cur_yaw,
-                                       const std::vector<int>& ids,
-                                       const std::vector<int>& view_num,
-                                       const double& max_decay,
-                                       std::vector<std::vector<Eigen::Vector2d>>& points,
-                                       std::vector<std::vector<double>>& yaws) {
-    points.clear();
-    yaws.clear();
-    int idx = 0;
-    for (const int& id : ids) {
-        // Scan all frontiers to find one with the same id
-        for (const FrontierCluster& cluster : clusters_) {
-            if (cluster.id_ == id) {
-                // Select the viewpoints that should be added to the graph search
-                std::vector<Viewpoint> current_viewpoints;
-
-                // Only viewpoints with more visible cells than a certain fraction of the
-                // top viewpoint are considered
-                int visib_thresh = cluster.viewpoints_.front().visib_num_ * max_decay;
-
-                bool first_cluster_overflow = false;
-
-                for (const Viewpoint& view : cluster.viewpoints_) {
-                    // Check if the maximum number of viewpoints has already been reached,
-                    // but not for the first cluster. For the first one, all viewpoints
-                    // are considered for now and there's a separate check below.
-                    if (idx > 0 && current_viewpoints.size() >= view_num[idx]) {
-                        break;
-                    } else if (idx == 0 && current_viewpoints.size() > view_num[idx]) {
-                        first_cluster_overflow = true;
-                        break;
-                    }
-
-                    // Check if the viewpoint is below the visibility threshold.
-                    // In that case, we can stop adding more viewpoints as the viewpoints are
-                    // sorted in descending order of visibility.
-                    if (view.visib_num_ <= visib_thresh) break;
-
-                    // If a viewpoint is very close to the current position and has a similar yaw,
-                    // it is considered reached by the robot and skipped
-                    double yaw_diff = std::remainder(view.yaw_ - cur_yaw, 2.0 * M_PI);
-                    if ((view.robot_pos_ - cur_pos).norm() < min_candidate_dist_ &&
-                        std::abs(yaw_diff) < min_candidate_yaw_diff_) continue;
-
-                    current_viewpoints.push_back(view);
-                }
-
-                // Separate maximum number of viewpoints check for the first cluster
-                // If the first cluster has too many viewpoints, we clear the current viewpoints and
-                // select the closest ones (which are still above the visibility threshold) instead.
-                if (first_cluster_overflow) {
-                    current_viewpoints.clear();
-                    std::vector<Viewpoint> sorted_viewpoints = cluster.viewpoints_;
-                    // Sort the viewpoints by distance from the current position, closest first
-                    sort(sorted_viewpoints.begin(), sorted_viewpoints.end(),
-                        [&cur_pos](const Viewpoint& v1, const Viewpoint& v2) { 
-                            return (v1.robot_pos_ - cur_pos).norm() < (v2.robot_pos_ - cur_pos).norm(); });
-
-                    for (const Viewpoint& view : sorted_viewpoints) {
-                        // Check if the maximum number of viewpoints has already been reached.
-                        if (current_viewpoints.size() >= view_num[idx]) break;
-
-                        // Skip if the viewpoint is below the visibility threshold.
-                        if (view.visib_num_ <= visib_thresh) continue;
-
-                        // If a viewpoint is very close to the current position and has a similar yaw,
-                        // it is considered reached by the robot and skipped
-                        double yaw_diff = std::remainder(view.yaw_ - cur_yaw, 2.0 * M_PI);
-                        if ((view.robot_pos_ - cur_pos).norm() < min_candidate_dist_ &&
-                            std::abs(yaw_diff) < min_candidate_yaw_diff_) continue;
-
-                        current_viewpoints.push_back(view);
-                    }
-                }
-
-                if (current_viewpoints.empty()) {
-                    // All viewpoints are very close, ignore the distance limit
-                    for (const Viewpoint& view : cluster.viewpoints_) {
-                        if (current_viewpoints.size() >= view_num[idx] || view.visib_num_ <= visib_thresh) break;
-                        current_viewpoints.push_back(view);
-                    }
-                }
-
-                // Get the positions and yaws of the selected viewpoints.
-                std::vector<Eigen::Vector2d> pts;
-                std::vector<double> ys;
-                
-                for (const Viewpoint& view : current_viewpoints) {
-                    pts.push_back(view.robot_pos_);
-                    ys.push_back(view.yaw_);
-                }                
-
-                points.push_back(pts);
-                yaws.push_back(ys);
-
-                ++idx;
-
-                continue;
-            }
-        }
-    }
-}
-
 void FrontierFinder::clearPathsFromClusters(const std::vector<int>& removed_groups) {
     if (removed_ids_.empty() && removed_groups.empty()) {
         return;
@@ -631,6 +527,117 @@ int FrontierFinder::getClusterCostSubmatrix(Eigen::MatrixXd& mat) {
     }
 
     return group_start_idx;
+}
+
+void FrontierFinder::getViewpointsInfo(const Eigen::Vector2d& cur_pos,
+                                       const double& cur_yaw,
+                                       const std::vector<int>& ids,
+                                       const std::vector<int>& view_num,
+                                       const double& max_decay,
+                                       std::vector<std::vector<Eigen::Vector2d>>& points,
+                                       std::vector<std::vector<double>>& yaws) {
+    points.clear();
+    yaws.clear();
+    int idx = 0;
+    for (const int& id : ids) {
+        // Scan all frontiers to find one with the same id
+        for (const FrontierCluster& cluster : clusters_) {
+            if (cluster.id_ == id) {
+                // Select the viewpoints that should be added to the graph search
+                std::vector<Viewpoint> current_viewpoints;
+
+                // Only viewpoints with more visible cells than a certain fraction of the
+                // top viewpoint are considered
+                int visib_thresh = cluster.viewpoints_.front().visib_num_ * max_decay;
+
+                // bool first_cluster_overflow = false;
+
+                for (const Viewpoint& view : cluster.viewpoints_) {
+                    // Check if the maximum number of viewpoints has already been reached.
+                    if (current_viewpoints.size() >= view_num[idx]) {
+                        break;
+                    }
+                    // but not for the first cluster. For the first one, all viewpoints
+                    // are considered for now and there's a separate check below.
+                    /*
+                    if (idx > 0 && current_viewpoints.size() >= view_num[idx]) {
+                        break;
+                    } else if (idx == 0 && current_viewpoints.size() > view_num[idx]) {
+                        first_cluster_overflow = true;
+                        break;
+                    }
+                    */
+
+                    // Check if the viewpoint is below the visibility threshold.
+                    // In that case, we can stop adding more viewpoints as the viewpoints are
+                    // sorted in descending order of visibility.
+                    if (view.visib_num_ < visib_thresh) break;
+
+                    // If a viewpoint is very close to the current position and has a similar yaw,
+                    // it is considered reached by the robot and skipped
+                    double yaw_diff = std::remainder(view.yaw_ - cur_yaw, 2.0 * M_PI);
+                    if ((view.robot_pos_ - cur_pos).norm() < min_candidate_dist_ &&
+                        std::abs(yaw_diff) < min_candidate_yaw_diff_) continue;
+
+                    current_viewpoints.push_back(view);
+                }
+
+                /*
+                // Separate maximum number of viewpoints check for the first cluster
+                // If the first cluster has too many viewpoints, we clear the current viewpoints and
+                // select the closest ones (which are still above the visibility threshold) instead.
+                if (first_cluster_overflow) {
+                    current_viewpoints.clear();
+                    std::vector<Viewpoint> sorted_viewpoints = cluster.viewpoints_;
+                    // Sort the viewpoints by distance from the current position, closest first
+                    sort(sorted_viewpoints.begin(), sorted_viewpoints.end(),
+                        [&cur_pos](const Viewpoint& v1, const Viewpoint& v2) { 
+                            return (v1.robot_pos_ - cur_pos).norm() < (v2.robot_pos_ - cur_pos).norm(); });
+
+                    for (const Viewpoint& view : sorted_viewpoints) {
+                        // Check if the maximum number of viewpoints has already been reached.
+                        if (current_viewpoints.size() >= view_num[idx]) break;
+
+                        // Skip if the viewpoint is below the visibility threshold.
+                        if (view.visib_num_ <= visib_thresh) continue;
+
+                        // If a viewpoint is very close to the current position and has a similar yaw,
+                        // it is considered reached by the robot and skipped
+                        double yaw_diff = std::remainder(view.yaw_ - cur_yaw, 2.0 * M_PI);
+                        if ((view.robot_pos_ - cur_pos).norm() < min_candidate_dist_ &&
+                            std::abs(yaw_diff) < min_candidate_yaw_diff_) continue;
+
+                        current_viewpoints.push_back(view);
+                    }
+                }
+                */
+
+                if (current_viewpoints.empty()) {
+                    // All viewpoints are very close, ignore the distance limit
+                    for (const Viewpoint& view : cluster.viewpoints_) {
+                        if (current_viewpoints.size() >= view_num[idx] || view.visib_num_ < visib_thresh) break;
+                        current_viewpoints.push_back(view);
+                    }
+                }
+
+                // Get the positions and yaws of the selected viewpoints.
+                std::vector<Eigen::Vector2d> pts;
+                std::vector<double> ys;
+                
+                for (const Viewpoint& view : current_viewpoints) {
+                    pts.push_back(view.robot_pos_);
+                    ys.push_back(view.yaw_);
+                }                
+
+                points.push_back(pts);
+                yaws.push_back(ys);
+
+                ++idx;
+
+                continue;
+            }
+        }
+    }
 }
     
 std::list<FrontierCluster> FrontierFinder::getFrontierClusters() {
@@ -801,12 +808,6 @@ int FrontierFinder::getOccupancy(const Eigen::Vector2d& pos) const {
 int FrontierFinder::getInflatedOccupancy(const Eigen::Vector2d& pos) const {
     return map_->getInflatedOccupancy(pos);
 }
-
-/*
-void FrontierFinder::getUpdatedBox(Eigen::Vector2i& bmin, Eigen::Vector2i& bmax, bool reset) {
-    map_->getUpdatedBox(bmin, bmax, reset);
-}
-*/
 
 void FrontierFinder::getUpdatedBox(Eigen::Vector2i& bmin, Eigen::Vector2i& bmax) const {
     map_->getUpdatedBox(bmin, bmax);

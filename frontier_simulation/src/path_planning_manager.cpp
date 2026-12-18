@@ -16,15 +16,15 @@ PathPlanningManager::PathPlanningManager(
     initParams();
 
     // TODO: find the actual values of these parameters for the cost function
-    ViewNode::vm_ = vm_;        // maximum velocity
-    ViewNode::yd_ = yd_;        // maximum yaw rate
-    ViewNode::w_y = w_y_;          // yaw change weight
-    ViewNode::w_dir_ = w_dir_;     // motion consistency weight
+    BaseNode::vm_ = vm_;        // maximum velocity
+    BaseNode::yd_ = yd_;        // maximum yaw rate
 
-    ViewNode::map_ = most_recent_map_;
-    ViewNode::map_resolution_ = resolution;
-    ViewNode::map_origin_ = origin;
-    ViewNode::astar_params_ = path_astar_params_;
+    BaseNode::map_ = most_recent_map_;
+    BaseNode::map_resolution_ = resolution;
+    BaseNode::map_origin_ = origin;
+    BaseNode::astar_params_ = path_astar_params_;
+    BaseNode::w_y_ = w_y_;          // yaw change weight
+    BaseNode::w_dir_ = w_dir_;     // motion consistency weight
 
     // Initialize utils
     vis_utils_.reset(new VisualizationUtils());
@@ -196,15 +196,16 @@ void PathPlanningManager::initParams() {
     declare_parameter<bool>("path_planning.global_tour_greedy", true);
     declare_parameter<bool>("path_planning.refine_local", true);
     declare_parameter<bool>("path_planning.consider_field", true);
-    declare_parameter<int>("path_planning.refine_num_clusters", 2);
+    declare_parameter<int>("path_planning.refine_num_targets", 2);
     declare_parameter<double>("path_planning.refine_radius", 1.0);
-    declare_parameter<int>("path_planning.refine_num_viewpoints", 20);
-    declare_parameter<int>("path_planning.refine_num_viewpoints_first", 30);
+    declare_parameter<int>("path_planning.refine_num_points", 20);
+    declare_parameter<int>("path_planning.refine_num_points_first", 30);
     declare_parameter<double>("path_planning.refine_max_decay", 0.5);
     declare_parameter<int>("path_planning.group_update_rate_ms", 2000);
     declare_parameter<double>("path_planning.field_query_res", 0.2);
     declare_parameter<double>("path_planning.field_query_box_size", 4.0);
     declare_parameter<double>("path_planning.variance_thresh", 3.0);
+    declare_parameter<int>("path_planning.min_group_size", 3);
     declare_parameter<double>("path_planning.field_group_radius", 2.0);
     declare_parameter<double>("path_planning.vm", 1.0);
     declare_parameter<double>("path_planning.yd", 0.7);
@@ -224,14 +225,14 @@ void PathPlanningManager::initParams() {
     RCLCPP_INFO(get_logger(), "path_planning.refine_local=%s", refine_local_ ? "true" : "false");
     consider_field_ = get_parameter("path_planning.consider_field").as_bool();
     RCLCPP_INFO(get_logger(), "path_planning.consider_field=%s", consider_field_ ? "true" : "false");
-    refine_num_clusters_ = get_parameter("path_planning.refine_num_clusters").as_int();
-    RCLCPP_INFO(get_logger(), "path_planning.refine_num_clusters=%d", refine_num_clusters_);
+    refine_num_targets_ = get_parameter("path_planning.refine_num_targets").as_int();
+    RCLCPP_INFO(get_logger(), "path_planning.refine_num_targets=%d", refine_num_targets_);
     refine_radius_ = get_parameter("path_planning.refine_radius").as_double();
     RCLCPP_INFO(get_logger(), "path_planning.refine_radius=%f", refine_radius_);
-    refine_num_viewpoints_ = get_parameter("path_planning.refine_num_viewpoints").as_int();
-    RCLCPP_INFO(get_logger(), "path_planning.refine_num_viewpoints=%d", refine_num_viewpoints_);
-    refine_num_viewpoints_first_ = get_parameter("path_planning.refine_num_viewpoints_first").as_int();
-    RCLCPP_INFO(get_logger(), "path_planning.refine_num_viewpoints_first=%d", refine_num_viewpoints_first_);
+    refine_num_points_ = get_parameter("path_planning.refine_num_points").as_int();
+    RCLCPP_INFO(get_logger(), "path_planning.refine_num_points=%d", refine_num_points_);
+    refine_num_points_first_ = get_parameter("path_planning.refine_num_points_first").as_int();
+    RCLCPP_INFO(get_logger(), "path_planning.refine_num_points_first=%d", refine_num_points_first_);
     refine_max_decay_ = get_parameter("path_planning.refine_max_decay").as_double();
     RCLCPP_INFO(get_logger(), "path_planning.refine_max_decay=%f", refine_max_decay_);
     group_update_rate_ms_ = get_parameter("path_planning.group_update_rate_ms").as_int();
@@ -242,6 +243,8 @@ void PathPlanningManager::initParams() {
     RCLCPP_INFO(get_logger(), "path_planning.field_query_box_size=%f", field_query_box_size_);
     variance_thresh_ = get_parameter("path_planning.variance_thresh").as_double();
     RCLCPP_INFO(get_logger(), "path_planning.variance_thresh=%f", variance_thresh_);
+    min_group_size_ = get_parameter("path_planning.min_group_size").as_int();
+    RCLCPP_INFO(get_logger(), "path_planning.min_group_size=%d", min_group_size_);
     field_group_radius_ = get_parameter("path_planning.field_group_radius").as_double();
     RCLCPP_INFO(get_logger(), "path_planning.field_group_radius=%f", field_group_radius_);
     vm_ = get_parameter("path_planning.vm").as_double();
@@ -270,23 +273,35 @@ void PathPlanningManager::initParams() {
 
 void PathPlanningManager::pathPlanningInit() {
     if (!path_planning_initialized_) {
-        publishEmptyMarkers();
+        publishFrontierStatusEmpty();
+        publishGroupStatusEmpty();
+        publishPathplanningStatusEmpty();
     }
 
     // Wait for the first odometry message and the map initialization
     if (!odometry_received_ || !map_ready_->load(std::memory_order_acquire))
         return;
 
+    Eigen::Vector2d hippo_position;
+    Eigen::Vector2d hippo_velocity;
+    double hippo_yaw;
+    {
+        std::lock_guard<std::mutex> lock(hippo_state_mutex_);
+        hippo_position = hippo_position_;
+        hippo_velocity = hippo_velocity_;
+        hippo_yaw = hippo_yaw_;
+    }
+
     // Complete one 360-degree rotation before starting the main path planning loop
     if (!init_rotation_started_) {
-        hippo_yaw_start_ = hippo_yaw_;
+        hippo_yaw_start_ = hippo_yaw;
         RCLCPP_INFO(this->get_logger(), "Starting initial rotation.");
         init_rotation_started_ = true;
     } else if (!init_rotation_finished_) {
-        double wrapped_yaw = wrapYaw(hippo_yaw_ - hippo_yaw_start_);
+        double wrapped_yaw = wrapYaw(hippo_yaw - hippo_yaw_start_);
         double target_yaw;
         if (wrapped_yaw < 3* M_PI / 2 && wrapped_yaw >= - M_PI / 4) {
-            target_yaw = hippo_yaw_ + M_PI / 4;
+            target_yaw = hippo_yaw + M_PI / 4;
             if (wrapped_yaw >= M_PI) {
                 init_rotation_halfway_ = true;
             }
@@ -308,8 +323,8 @@ void PathPlanningManager::pathPlanningInit() {
         geometry_msgs::msg::Vector3Stamped target_pos_msg;
         target_pos_msg.header.stamp = this->now();
         target_pos_msg.header.frame_id = "map";
-        target_pos_msg.vector.x = hippo_position_.x();
-        target_pos_msg.vector.y = hippo_position_.y();
+        target_pos_msg.vector.x = hippo_position.x();
+        target_pos_msg.vector.y = hippo_position.y();
         target_pos_msg.vector.z = 0.0;
         publisher_pos_target_->publish(target_pos_msg);
 
@@ -339,10 +354,10 @@ int PathPlanningManager::pathPlanningCallback() {
     bool reset_chunks = true;
     most_recent_map_ = planning_maps_->acquire(reset_updated_box, reset_chunks);
     frontier_finder_->setMap(most_recent_map_);
-    ViewNode::map_ = most_recent_map_;
+    BaseNode::map_ = most_recent_map_;
 
     path_astar_params_.max_search_time = max_search_time_global_;
-    ViewNode::astar_params_ = path_astar_params_;
+    BaseNode::astar_params_ = path_astar_params_;
 
     Eigen::Vector2d hippo_position;
     Eigen::Vector2d hippo_velocity;
@@ -362,19 +377,18 @@ int PathPlanningManager::pathPlanningCallback() {
 
     double t1_frontier_update = this->now().seconds();
 
-    std::vector<int> chunks_free_adrs;
-    std::vector<Eigen::Vector2i> bmin, bmax;
-    most_recent_map_->getChunksFreeAdrs(chunks_free_adrs);
-    most_recent_map_->getChunkBoxes(bmin, bmax);
-
     // find frontiers, sample viewpoints
     frontier_finder_->findFrontiers();
     frontier_finder_->computeClustersToVisit();
     
     if (frontier_finder_->getFrontierClusters().empty()) {
-        RCLCPP_INFO(this->get_logger(), "No frontier clusters available.");
-        publishEmptyMarkers();
-        return NO_FRONTIER;
+        publishFrontierStatusEmpty();
+        if (groups_.empty()) {
+            RCLCPP_INFO(this->get_logger(), "No frontier clusters or high variance groups available.");
+            publishGroupStatusEmpty();
+            publishPathplanningStatusEmpty();
+            return NO_TARGET;
+        }
     }
 
     double t2_frontier_update = this->now().seconds();
@@ -387,6 +401,7 @@ int PathPlanningManager::pathPlanningCallback() {
 
     std::vector<int> removed_cluster_ids = frontier_finder_->getRemovedIds();
 
+    /*
     std::string removed_info = "Removed cluster IDs: ";
     for (int removed_id : removed_cluster_ids) {
         std::ostringstream oss;
@@ -396,31 +411,30 @@ int PathPlanningManager::pathPlanningCallback() {
     }
     RCLCPP_INFO(this->get_logger(), "%s", removed_info.c_str());
 
-    removed_info = "Removed group IDs before clearing paths and costs: ";
-    for (int removed_id : removed_groups_) {
-        std::ostringstream oss;
-        oss << removed_id;
-        if (removed_id != removed_groups_.back()) oss << ",";
-        removed_info += oss.str();
-    }
-    RCLCPP_INFO(this->get_logger(), "%s", removed_info.c_str());
-
     std::list<FrontierCluster> frontier_clusters_tmp = frontier_finder_->getFrontierClusters();
     RCLCPP_INFO(this->get_logger(), "Number of frontier clusters (total, old, new): %zu, %d, %d",
         frontier_clusters_tmp.size(), frontier_finder_->getNumOldClusters(), frontier_finder_->getNumNewClusters());
-    RCLCPP_INFO(this->get_logger(), "Number of groups (total, old, new): %zu, %ld, %ld", groups_.size(),
-        std::distance(groups_.begin(), first_new_group_), std::distance(first_new_group_, groups_.end()));
-    RCLCPP_INFO(this->get_logger(), "The first cluster has %zu paths to groups before path recomputation.",
-        frontier_clusters_tmp.front().paths_to_groups_.size());
+
+    if (consider_field_) {
+        removed_info = "Removed group IDs before clearing paths and costs: ";
+        for (int removed_id : removed_groups_) {
+            std::ostringstream oss;
+            oss << removed_id;
+            if (removed_id != removed_groups_.back()) oss << ",";
+            removed_info += oss.str();
+        }
+        RCLCPP_INFO(this->get_logger(), "%s", removed_info.c_str());
+    
+        RCLCPP_INFO(this->get_logger(), "Number of groups (total, old, new): %zu, %ld, %ld", groups_.size(),
+            std::distance(groups_.begin(), first_new_group_), std::distance(first_new_group_, groups_.end()));
+        RCLCPP_INFO(this->get_logger(), "The first cluster has %zu paths to groups before path recomputation.",
+            frontier_clusters_tmp.front().paths_to_groups_.size());
+    }
+    */
 
     // Clear costs and paths to previously removed targets from the remaining clusters/groups
     frontier_finder_->clearPathsFromClusters(removed_groups_);
-    
-    RCLCPP_INFO(this->get_logger(), "Cleared outdated costs and paths from clusters.");
-
-    clearPathsFromGroups(removed_cluster_ids);
-
-    RCLCPP_INFO(this->get_logger(), "Cleared outdated costs and paths from groups.");
+    if (consider_field_) clearPathsFromGroups(removed_cluster_ids);
 
     // Compute the global paths and costs to/from the clusters, groups,
     // and the robot's current position
@@ -441,10 +455,14 @@ int PathPlanningManager::pathPlanningCallback() {
                                costs_robot_oldGr, paths_robot_oldGr,
                                costs_robot_newGr, paths_robot_newGr);
 
+    /*
     RCLCPP_INFO(this->get_logger(), "Computed global paths and costs.");
-    frontier_clusters_tmp = frontier_finder_->getFrontierClusters();
-    RCLCPP_INFO(this->get_logger(), "The first cluster has %zu paths to groups after path recomputation.",
-        frontier_clusters_tmp.front().paths_to_groups_.size());
+    if (consider_field_) {
+        frontier_clusters_tmp = frontier_finder_->getFrontierClusters();
+        RCLCPP_INFO(this->get_logger(), "The first cluster has %zu paths to groups after path recomputation.",
+            frontier_clusters_tmp.front().paths_to_groups_.size());
+    }
+    */
 
     // Get the full cost matrix
     Eigen::MatrixXd cost_mat;
@@ -454,25 +472,30 @@ int PathPlanningManager::pathPlanningCallback() {
                       costs_robot_oldGr,
                       costs_robot_newGr);
 
-    RCLCPP_INFO(this->get_logger(), "Cost matrix computed.");
+    // Cleanup
+    first_new_group_ = groups_.end();
 
     double t2_cost_matrix = this->now().seconds();
 
     // --------------------------------------------------------------------------------
 
-    // Make a cluster_indexer and group_indexer to access the lists easier at later stages
+    // Pre-processing for further steps
+
+    // Store the current state of frontier clusters and high variance groups for later use
     std::list<FrontierCluster> frontier_clusters = frontier_finder_->getFrontierClusters();
+    std::list<HighVarGroup> groups = groups_;
+
+    // Make a cluster_indexer and group_indexer to access the lists easier at later stages
     std::vector<std::list<FrontierCluster>::iterator> cluster_indexer;
     for (auto it = frontier_clusters.begin(); it != frontier_clusters.end(); ++it)
         cluster_indexer.push_back(it);
 
     std::vector<std::list<HighVarGroup>::iterator> group_indexer;
-    for (auto it = groups_.begin(); it != groups_.end(); ++it)
+    for (auto it = groups.begin(); it != groups.end(); ++it)
         group_indexer.push_back(it);
 
     int num_clusters = frontier_clusters.size();
-
-    first_new_group_ = groups_.end();
+    int num_groups = groups.size();
 
     // --------------------------------------------------------------------------------
 
@@ -505,50 +528,60 @@ int PathPlanningManager::pathPlanningCallback() {
     double next_yaw;
 
     path_astar_params_.max_search_time = max_search_time_local_;
-    ViewNode::astar_params_ = path_astar_params_;
+    // ViewNode::astar_params_ = path_astar_params_;
+    BaseNode::astar_params_ = path_astar_params_;
 
     // Refine the local tour if the flag is enabled
     std::vector<Eigen::Vector2d> refined_points;
     std::vector<double> refined_yaws;
+    bool refinement_completed = false;
     if (refine_local_) {
-        // Vector that holds the IDs of the clusters that are considered for refinement
+        // Vector that holds the global tour IDs of the clusters/groups that are considered for refinement
         std::vector<int> refined_ids;
 
-        // Number of clusters to consider in the refinement
-        int k_num = std::min(refine_num_clusters_, static_cast<int>(tour.size()));
+        // Vectors that hold the IDs of the clusters and groups, which are needed to reference the clusters_
+        // and groups_ lists.
+        std::vector<int> refined_cluster_ids;
+        std::vector<int> refined_group_ids;
 
-        // Store the IDs of the first k clusters in the tour.
+        // Number of clusters/groups to consider in the refinement, capped at refine_num_targets_
+        int k_num = std::min(refine_num_targets_, static_cast<int>(tour.size()));
+
+        // Store the IDs of the first k clusters/groups in the tour.
         // Additionally, check the distance from the current hippo position and stop
-        // adding clusters if the cluster centroid is too far away.
+        // adding clusters/groups if the cluster/group center is too far away.
         for (int i = 0; i < k_num; ++i) {
-            if ((cluster_indexer[tour[i]]->average_pos_ - hippo_position).norm()
-                    > refine_radius_) break;
+            if (tour[i] < num_clusters) {
+                if ((cluster_indexer[tour[i]]->average_pos_ - hippo_position).norm() > refine_radius_) {
+                    break;
+                } else {
+                    refined_cluster_ids.push_back(tour[i]);
+                }
+            } else {
+                if ((group_indexer[tour[i] - num_clusters]->center_ - hippo_position).norm() > refine_radius_) {
+                    break;
+                } else {
+                    refined_group_ids.push_back(tour[i] - num_clusters);
+                }
+            }
             refined_ids.push_back(tour[i]);
         }
 
-        // Check if there are enough clusters for refinement to proceed
+        // Check if there are enough clusters/groups for refinement to proceed
         if (!refined_ids.empty()) {
-            // Define vector that specifies the maximum number of viewpoints for each cluster in the
-            // refinement
-            std::vector<int> refine_num_viewpoints_vec(refined_ids.size(), refine_num_viewpoints_);
-            refine_num_viewpoints_vec[0] = refine_num_viewpoints_first_;
-
-            // Get top viewpoints for the next K frontiers. These are the viewpoints that
-            // will be considered for refinement.
-            // For the first cluster, all viewpoints above the visibility threshold
-            // are considered (refine_max_decay_).
-            // For all subsequent clusters, additionally to checking the threshold,
-            // the maximum number of viewpoints is also considered (refine_num_viewpoints_).
+            // Get the points of the clusters and groups in the refinement.
             std::vector<std::vector<Eigen::Vector2d>> n_points;
             std::vector<std::vector<double>> n_yaws;
-            frontier_finder_->getViewpointsInfo(hippo_position,
-                                                hippo_yaw,
-                                                refined_ids,
-                                                refine_num_viewpoints_vec,
-                                                refine_max_decay_,
-                                                n_points,
-                                                n_yaws);
+            getRefinementPoints(hippo_position,
+                                hippo_yaw,
+                                refined_ids,
+                                refined_cluster_ids,
+                                refined_group_ids,
+                                num_clusters,
+                                n_points,
+                                n_yaws);
 
+            
             // Calculate the refined positions and yaws
             refineLocalTour(hippo_position,
                             hippo_velocity,
@@ -557,25 +590,33 @@ int PathPlanningManager::pathPlanningCallback() {
                             n_yaws,
                             refined_points,
                             refined_yaws);
-
+            
             next_pos = refined_points.front();
             next_yaw = refined_yaws.front();
-        } else {
-            // If no clusters are available for refinement,
-            // fall back to the top viewpoint of the first cluster
-            next_pos = cluster_indexer[tour.front()]->viewpoints_.front().robot_pos_;
-            next_yaw = cluster_indexer[tour.front()]->viewpoints_.front().yaw_;
-
-            // TODO: Maybe publish empty refined viewpoints marker
+            refinement_completed = true;
         }
-    } else {
+    }
+
+    if (!refine_local_ || (refine_local_ && !refinement_completed)) {
+        // If the refinement is disabled or no clusters/groups are available for refinement,
+        // fall back to the top viewpoint of the first cluster or the center of the first group in the tour
         if (tour.front() < num_clusters) {
             // Simply pick the top viewpoint of the first cluster in the tour
             next_pos = cluster_indexer[tour.front()]->viewpoints_.front().robot_pos_;
             next_yaw = cluster_indexer[tour.front()]->viewpoints_.front().yaw_;
         } else {
             next_pos = group_indexer[tour.front() - num_clusters]->center_;
-            next_yaw = 0.0; // Default yaw for group centers
+            if (tour.size() > 1) {
+                Eigen::Vector2d dir;
+                if (tour[1] < num_clusters) {
+                    dir = cluster_indexer[tour[1]]->viewpoints_.front().robot_pos_ - next_pos;
+                } else {
+                    dir = group_indexer[tour[1] - num_clusters]->center_ - next_pos;
+                }
+                next_yaw = std::atan2(dir.y(), dir.x());
+            } else {
+                next_yaw = 0.0;
+            }
         }
     }
 
@@ -605,12 +646,20 @@ int PathPlanningManager::pathPlanningCallback() {
     // Store data for visualization
     {
         std::lock_guard<std::mutex> lock(viz_mutex_);
-        frontier_clusters_ = frontier_clusters;
-        removed_cluster_ids_ = removed_cluster_ids;
-        cost_mat_ = cost_mat;
-        tour_ = tour;
-        refined_points_ = refined_points;
-        refined_yaws_ = refined_yaws;
+        frontier_clusters_info_ = frontier_clusters;
+        removed_cluster_ids_info_ = removed_cluster_ids;
+        groups_info_ = groups;
+        cost_mat_info_ = cost_mat;
+        tour_info_ = tour;
+        refined_points_info_ = refined_points;
+        refined_yaws_info_ = refined_yaws;
+
+        paths_robot_info_.clear();
+        paths_robot_info_.reserve(num_clusters + num_groups);
+        paths_robot_info_.insert(paths_robot_info_.end(), paths_robot_oldCl.begin(), paths_robot_oldCl.end());
+        paths_robot_info_.insert(paths_robot_info_.end(), paths_robot_newCl.begin(), paths_robot_newCl.end());
+        paths_robot_info_.insert(paths_robot_info_.end(), paths_robot_oldGr.begin(), paths_robot_oldGr.end());
+        paths_robot_info_.insert(paths_robot_info_.end(), paths_robot_newGr.begin(), paths_robot_newGr.end());
 
         t_data_acquire_ = t2_data_acquire - t1_data_acquire;
         t_frontier_update_ = t2_frontier_update - t1_frontier_update;
@@ -729,6 +778,93 @@ void PathPlanningManager::findGlobalTour(std::vector<int> & tour,
     }
 }
 
+void PathPlanningManager::getRefinementPoints(const Eigen::Vector2d& hippo_position,
+                                              const double& hippo_yaw,
+                                              const std::vector<int>& refined_ids,
+                                              const std::vector<int>& refined_cluster_ids,
+                                              const std::vector<int>& refined_group_ids,
+                                              const int& num_clusters,
+                                              std::vector<std::vector<Eigen::Vector2d>>& n_points,
+                                              std::vector<std::vector<double>>& n_yaws) {
+    // Define vectors that specify the maximum number of points for each cluster/group
+    // in the refinement. The first target can have a higher number of points than the rest.
+    std::vector<int> refine_num_points_clusters(refined_cluster_ids.size(), refine_num_points_);
+    std::vector<int> refine_num_points_groups(refined_group_ids.size(), refine_num_points_);
+    if (refined_ids[0] < num_clusters) {
+        refine_num_points_clusters[0] = refine_num_points_first_;
+    } else {
+        refine_num_points_groups[0] = refine_num_points_first_;
+    }
+
+    // Get top viewpoints of clusters in the refinement.
+    std::vector<std::vector<Eigen::Vector2d>> n_points_clusters;
+    std::vector<std::vector<double>> n_yaws_clusters;
+    frontier_finder_->getViewpointsInfo(hippo_position,
+                                        hippo_yaw,
+                                        refined_cluster_ids,
+                                        refine_num_points_clusters,
+                                        refine_max_decay_,
+                                        n_points_clusters,
+                                        n_yaws_clusters);
+
+    // Get high variance points of groups in the refinement.
+    std::vector<std::vector<Eigen::Vector2d>> n_points_groups;
+    int idx = 0;
+    for (const int& group_id : refined_group_ids) {
+        // Scan all groups to find one with the same id
+        for (const HighVarGroup& group : groups_) {
+            if (group.id_ == group_id) {
+                // Select the points that should be added to the graph search
+                std::vector<Eigen::Vector2d> current_points;
+                
+                for (const Eigen::Vector2d& pt : group.points_) {
+                    // Check if the maximum number of viewpoints has already been reached.
+                    if (current_points.size() >= refine_num_points_groups[idx]) {
+                        break;
+                    }
+
+                    // If a point is very close to the current position,
+                    // it is considered reached by the robot and skipped
+                    if ((pt - hippo_position).norm() < frontier_params_.min_candidate_dist) continue;
+
+                    current_points.push_back(pt);
+                }
+
+                if (current_points.empty()) {
+                    for (const Eigen::Vector2d& pt : group.points_) {
+                        if (current_points.size() >= refine_num_points_groups[idx]) {
+                            break;
+                        }
+                        current_points.push_back(pt);
+                    }
+                }
+
+                n_points_groups.push_back(current_points);
+                ++idx;
+                continue;
+            }
+        }
+    }
+
+    // Merge the points vectors into a single vector and extend the yaws vector so that it
+    // has the same length.
+    n_points.clear();
+    n_yaws.clear();
+    int cluster_idx = 0;
+    int group_idx = 0;
+    for (const int& tour_id : refined_ids) {
+        if (tour_id < num_clusters) {
+            n_points.push_back(n_points_clusters[cluster_idx]);
+            n_yaws.push_back(n_yaws_clusters[cluster_idx]);
+            ++cluster_idx;
+        } else {
+            n_points.push_back(n_points_groups[group_idx]);
+            n_yaws.emplace_back();
+            ++group_idx;
+        }
+    }
+}
+
 void PathPlanningManager::refineLocalTour(const Eigen::Vector2d& cur_pos,
                                           const Eigen::Vector2d& cur_vel,
                                           const double& cur_yaw,
@@ -737,49 +873,74 @@ void PathPlanningManager::refineLocalTour(const Eigen::Vector2d& cur_pos,
                                           std::vector<Eigen::Vector2d>& refined_pts,
                                           std::vector<double>& refined_yaws) {
     // Create graph for viewpoints selection
-    GraphSearch<ViewNode> g_search;
-    std::vector<ViewNode::Ptr> last_group, cur_group;
+    GraphSearch<BaseNode> g_search;
+    std::vector<BaseNode::Ptr> last_node_group, cur_node_group;
 
     // Add the current robot state as the root node
-    ViewNode::Ptr first(new ViewNode(cur_pos, cur_yaw));
-    first->vel_ = cur_vel;
+    BaseNode::Ptr first(new ViewNode(cur_pos, cur_yaw));
+    // first->vel_ = cur_vel;
     g_search.addNode(first);
-    last_group.push_back(first);
+    last_node_group.push_back(first);
 
-    // Add provided viewpoints of each cluster to the graph
-    // Each viewpoint in the first cluster is a child of the current robot node.
-    // Each viewpoint in the second cluster is a child of all viewpoints in the
-    // first cluster, and so on.
+    // Add provided points of each cluster/group to the graph.
+    // Each point in the first cluster/group is a child of the current robot node.
+    // Each point in the second cluster/group is a child of all points in the
+    // first cluster/group, and so on.
     for (int i = 0; i < n_points.size(); ++i) {
-        // Create nodes for viewpoints of one frontier cluster
-        for (int j = 0; j < n_points[i].size(); ++j) {
-            ViewNode::Ptr node(new ViewNode(n_points[i][j], n_yaws[i][j]));
-            g_search.addNode(node);
-            // Connect a node to all nodes in the last group
-            for (auto nd : last_group)
-                g_search.addEdge(nd->id_, node->id_);
-            cur_group.push_back(node);
+        // Create nodes for points of one cluster/group
+        if (n_yaws[i].empty()) {
+            // Case: high variance group
+            for (int j = 0; j < n_points[i].size(); ++j) {
+                BaseNode::Ptr node(new BaseNode(n_points[i][j]));
+                g_search.addNode(node);
+                // Connect a node to all nodes in the last group
+                for (auto nd : last_node_group)
+                    g_search.addEdge(nd->id_, node->id_);
+                cur_node_group.push_back(node);
+            }
+        } else {
+            // Case: frontier cluster
+            for (int j = 0; j < n_points[i].size(); ++j) {
+                ViewNode::Ptr node(new ViewNode(n_points[i][j], n_yaws[i][j]));
+                g_search.addNode(node);
+                // Connect a node to all nodes in the last group
+                for (auto nd : last_node_group)
+                    g_search.addEdge(nd->id_, node->id_);
+                cur_node_group.push_back(node);
+            }
         }
+            
         // Store nodes for this group for connecting edges
-        last_group = cur_group;
-        cur_group.clear();
+        last_node_group = cur_node_group;
+        cur_node_group.clear();
     }
 
     // Search optimal sequence in the graph
     // The optimal sequence is the one that reaches a leaf node (node in the last
-    // cluster) and has the lowest cost.
-    std::vector<ViewNode::Ptr> path;
+    // cluster/group) and has the lowest cost.
+    std::vector<BaseNode::Ptr> path;
     double t1 = this->now().seconds();
-    g_search.FullDijkstraSearchMod(first->id_, path);
+    g_search.FullDijkstraSearch(first->id_, path);
     double t2 = this->now().seconds();
     if (t2-t1 > dijkstra_max_time_) dijkstra_max_time_ = t2-t1;
     RCLCPP_INFO(this->get_logger(), "Dijkstra search completed in %f seconds (max time: %f seconds)",
                 t2 - t1, dijkstra_max_time_);
-    
+
     // Return searched sequence
     for (int i = 1; i < path.size(); ++i) {
         refined_pts.push_back(path[i]->pos_);
-        refined_yaws.push_back(path[i]->yaw_);
+        if (const auto view_node = std::dynamic_pointer_cast<ViewNode>(path[i])) {
+            refined_yaws.push_back(view_node->yaw_);
+        } else {
+            // Calculate yaw values for points in high variance groups
+            // so that they are consistent with the next point in the path
+            if (i < path.size() - 1) {
+                Eigen::Vector2d dir = path[i+1]->pos_ - path[i]->pos_;
+                refined_yaws.push_back(std::atan2(dir.y(), dir.x()));
+            } else {
+                refined_yaws.push_back(0.0);
+            }
+        }
     }
 }
 
@@ -847,8 +1008,6 @@ void PathPlanningManager::computeGlobalPathsAndCosts(const Eigen::Vector2d& cur_
     int num_old_clusters = static_cast<int>(old_clusters_pos.size());
     int num_new_clusters = static_cast<int>(new_clusters_pos.size());
 
-    RCLCPP_INFO(this->get_logger(), "Number of old clusters: %d, Number of new clusters: %d.", num_old_clusters, num_new_clusters);
-
     // Get the positions of old and new groups
     std::vector<Eigen::Vector2d> old_groups_pos;
     std::vector<Eigen::Vector2d> new_groups_pos;
@@ -860,8 +1019,6 @@ void PathPlanningManager::computeGlobalPathsAndCosts(const Eigen::Vector2d& cur_
     }
     int num_old_groups = static_cast<int>(old_groups_pos.size());
     int num_new_groups = static_cast<int>(new_groups_pos.size());
-
-    RCLCPP_INFO(this->get_logger(), "Number of old groups: %d, Number of new groups: %d.", num_old_groups, num_new_groups);
 
     // 1.1 Old clusters <-> new clusters
     for (int i = 0; i < num_old_clusters; ++i) {
@@ -987,14 +1144,12 @@ void PathPlanningManager::computeGlobalPathsAndCosts(const Eigen::Vector2d& cur_
         jobs.push_back(job);
     }
 
-    RCLCPP_INFO(this->get_logger(), "Total number of jobs to process: %d.", static_cast<int>(jobs.size()));
 
     // 2) Compute costs and paths in parallel. Each iteration only reads the
     //    job's data and writes its own results[i].
     std::vector<CostResult> results(jobs.size());
     processJobsParallel(jobs, results);
 
-    RCLCPP_INFO(this->get_logger(), "Jobs processed.");
 
     // 3) Extract the paths and costs from the results
     std::vector<double> costs_oldCl_newCl;
@@ -1115,7 +1270,6 @@ void PathPlanningManager::computeGlobalPathsAndCosts(const Eigen::Vector2d& cur_
         ++result_idx;
     }
 
-    RCLCPP_INFO(this->get_logger(), "Number of results extracted: %d", result_idx);
 
     // 4) Apply the results to the clusters and groups
 
@@ -1126,8 +1280,6 @@ void PathPlanningManager::computeGlobalPathsAndCosts(const Eigen::Vector2d& cur_
                                          costs_oldCl_newGr, paths_oldCl_newGr,
                                          costs_newCl_oldGr, paths_newCl_oldGr,
                                          costs_newCl_newGr, paths_newCl_newGr);
-
-    RCLCPP_INFO(this->get_logger(), "Applied costs and paths to clusters.");
 
     // 4.3.2 New groups -> old clusters
     int i = 0;
@@ -1141,8 +1293,6 @@ void PathPlanningManager::computeGlobalPathsAndCosts(const Eigen::Vector2d& cur_
         }
     }
 
-    RCLCPP_INFO(this->get_logger(), "Applied new groups -> old clusters.");
-
     // 4.4.2 Old groups -> new clusters
     i = 0;
     for (int j = 0; j < num_new_clusters; ++j) {
@@ -1154,8 +1304,6 @@ void PathPlanningManager::computeGlobalPathsAndCosts(const Eigen::Vector2d& cur_
             ++i;
         }
     }
-
-    RCLCPP_INFO(this->get_logger(), "Applied old groups -> new clusters.");
     
     // 4.5.2 New groups -> new clusters
     i = 0;
@@ -1168,8 +1316,6 @@ void PathPlanningManager::computeGlobalPathsAndCosts(const Eigen::Vector2d& cur_
             ++i;
         }
     }
-
-    RCLCPP_INFO(this->get_logger(), "Applied new groups -> new clusters.");
 
     // 4.6 Old groups <-> new groups
     i = 0;
@@ -1186,7 +1332,6 @@ void PathPlanningManager::computeGlobalPathsAndCosts(const Eigen::Vector2d& cur_
             ++i;
         }
     }
-    RCLCPP_INFO(this->get_logger(), "Applied old groups <-> new groups.");
 
     // 4.7 New groups <-> new groups
     i = 0;
@@ -1203,9 +1348,8 @@ void PathPlanningManager::computeGlobalPathsAndCosts(const Eigen::Vector2d& cur_
             ++i;
         }
     }
-    RCLCPP_INFO(this->get_logger(), "Applied new groups <-> new groups.");
+
     // 4.8 - 4.11 are processed outside this function
-    RCLCPP_INFO(this->get_logger(), "Results applied.");
 }
 
 void PathPlanningManager::processJobsParallel(const std::vector<CostJob>& jobs, 
@@ -1215,14 +1359,14 @@ void PathPlanningManager::processJobsParallel(const std::vector<CostJob>& jobs,
     #pragma omp parallel
     {
         Astar astar;
-        astar.init(ViewNode::astar_params_, ViewNode::map_);
+        astar.init(BaseNode::astar_params_, BaseNode::map_);
         RayCaster caster;
-        caster.setParams(ViewNode::map_resolution_, ViewNode::map_origin_);
+        caster.setParams(BaseNode::map_resolution_, BaseNode::map_origin_);
 
         #pragma omp for schedule(dynamic)
         for (int i = 0; i < static_cast<int>(jobs.size()); ++i) {
             if (jobs[i].is_self) continue;
-            results[i].cost = ViewNode::computeCostMod(
+            results[i].cost = BaseNode::computeCostBaseBase(
                 jobs[i].pos_1, jobs[i].pos_2, jobs[i].vel_1, results[i].path, astar, caster);
         }
     }
@@ -1418,6 +1562,7 @@ void PathPlanningManager::HandleQueryResponse(
         }
     }
 
+    /*
     std::string removed_info = "Removed group IDs after removing groups: ";
     for (int removed_id : removed_groups_) {
         std::ostringstream oss;
@@ -1426,6 +1571,7 @@ void PathPlanningManager::HandleQueryResponse(
         removed_info += oss.str();
     }
     RCLCPP_INFO(this->get_logger(), "%s", removed_info.c_str());
+    */
 
     int num_removed_groups = static_cast<int>(removed_groups_.size());
     int num_old_groups = static_cast<int>(groups_.size());
@@ -1450,15 +1596,11 @@ void PathPlanningManager::HandleQueryResponse(
         }
     }
 
-    first_new_group_ = groups_.end();
-
-    if (filtered_positions.empty()) {
-        return;
-    }
-
     // Group the positions
     // TODO: Maybe improve the grouping algorithm, similarly to the frontier clustering
     // TODO: Maybe restrict to groups within the request box instead of considering all groups
+
+    first_new_group_ = groups_.end();
     for (size_t i = 0; i < filtered_positions.size(); ++i) {
         bool added = false;
         for (auto& group : groups_) {
@@ -1487,12 +1629,29 @@ void PathPlanningManager::HandleQueryResponse(
         }
     }
 
+    // Remove newly added groups that do not meet the minimum group size requirement
+    if (first_new_group_ != groups_.end()) {
+        auto it = first_new_group_;
+        while (it != groups_.end()) {
+            if (it->points_.size() < static_cast<size_t>(min_group_size_)) {
+                const bool erasing_first = (it == first_new_group_);
+                it = groups_.erase(it);
+                if (erasing_first) {
+                    first_new_group_ = it;
+                }
+            } else {
+                ++it;
+            }
+        }
+    }
+
     // Reset indices of groups
     int idx = 0;
     for (auto& group : groups_) {
         group.id_ = idx++;
     }
 
+    /*
     std::string id_info = "Group IDs after group processing: ";
     for (const auto& group : groups_) {
         std::ostringstream oss;
@@ -1506,26 +1665,7 @@ void PathPlanningManager::HandleQueryResponse(
 
     RCLCPP_INFO(this->get_logger(), "Group processing completed with %d removed groups, %d old groups, %d new groups",
         num_removed_groups, num_old_groups, num_new_groups);
-
-    // Visualization
-    visualization_msgs::msg::Marker marker_high_var_poses;
-    marker_high_var_poses.ns = "high_var_poses";
-    marker_high_var_poses.header.frame_id = "map";
-    marker_high_var_poses.header.stamp = this->now();
-    vis_utils_->drawPositions(marker_high_var_poses, filtered_positions, 0.05, {0.0, 1.0, 0.0});
-    publisher_high_var_poses_->publish(marker_high_var_poses);
-
-    std::vector<Eigen::Vector2d> group_centers;
-    for (const auto& group : groups_) {
-        group_centers.push_back(group.center_);
-    }
-
-    visualization_msgs::msg::Marker marker_grouped_positions;
-    marker_grouped_positions.ns = "grouped_positions";
-    marker_grouped_positions.header.frame_id = "map";
-    marker_grouped_positions.header.stamp = this->now();
-    vis_utils_->drawPositions(marker_grouped_positions, group_centers, 0.1, {1.0, 0.0, 0.0});
-    publisher_grouped_positions_->publish(marker_grouped_positions);
+    */
 }
 
 void PathPlanningManager::publishRvizAndInfo() {
@@ -1538,10 +1678,12 @@ void PathPlanningManager::publishRvizAndInfo() {
     // Get the data to be published
     std::list<FrontierCluster> frontier_clusters;
     std::vector<int> removed_cluster_ids;
+    std::list<HighVarGroup> groups;
     Eigen::MatrixXd cost_mat;
     std::vector<int> tour;
     std::vector<Eigen::Vector2d> refined_points;
     std::vector<double> refined_yaws;
+    std::vector<std::vector<Eigen::Vector2d>> paths_robot;
     
     double t_data_acquire;
     double t_frontier_update;
@@ -1550,12 +1692,14 @@ void PathPlanningManager::publishRvizAndInfo() {
     double t_local_refine;
     {
         std::lock_guard<std::mutex> lock(viz_mutex_);
-        frontier_clusters = frontier_clusters_;
-        removed_cluster_ids = removed_cluster_ids_;
-        cost_mat = cost_mat_;
-        tour = tour_;
-        refined_points = refined_points_;
-        refined_yaws = refined_yaws_;
+        frontier_clusters = frontier_clusters_info_;
+        removed_cluster_ids = removed_cluster_ids_info_;
+        groups = groups_info_;
+        cost_mat = cost_mat_info_;
+        tour = tour_info_;
+        refined_points = refined_points_info_;
+        refined_yaws = refined_yaws_info_;
+        paths_robot = paths_robot_info_;
 
         t_data_acquire = t_data_acquire_;
         t_frontier_update = t_frontier_update_;
@@ -1564,7 +1708,114 @@ void PathPlanningManager::publishRvizAndInfo() {
         t_local_refine = t_local_refine_;
     }
 
-    // Publish info and visualization
+
+    // Publish visualization for rviz
+
+    // Frontier clusters
+    publishFrontierStatus(frontier_clusters);
+
+    // Global path and global tour viewpoints
+
+    // Get the path connecting the viewpoints in the tour
+    std::vector<std::list<FrontierCluster>::iterator> cluster_indexer;
+    for (auto it = frontier_clusters.begin(); it != frontier_clusters.end(); ++it)
+        cluster_indexer.push_back(it);
+
+    std::vector<std::list<HighVarGroup>::iterator> group_indexer;
+    for (auto it = groups.begin(); it != groups.end(); ++it)
+        group_indexer.push_back(it);
+
+    int num_clusters = frontier_clusters.size();
+    int num_groups = groups.size();
+
+    std::vector<Eigen::Vector2d> path;
+    std::vector<Eigen::Vector2d> global_viewpoints_pos;
+    std::vector<double> global_viewpoints_yaws;
+
+    path = paths_robot[tour.front()];
+    
+    for (int i = 0; i < tour.size() - 1; ++i) {
+        // Move to path to next cluster or group
+        int cur_idx = tour[i];
+        int next_idx = tour[i + 1];
+        std::list<std::vector<Eigen::Vector2d>>::iterator path_iter;
+
+        if (cur_idx < num_clusters) {
+            if (next_idx < num_clusters) {
+                path_iter = cluster_indexer[cur_idx]->paths_to_clusters_.begin();
+            } else {
+                path_iter = cluster_indexer[cur_idx]->paths_to_groups_.begin();
+                next_idx -= num_clusters;
+            }
+            global_viewpoints_pos.push_back(cluster_indexer[cur_idx]->viewpoints_[0].robot_pos_);
+            global_viewpoints_yaws.push_back(cluster_indexer[cur_idx]->viewpoints_[0].yaw_);
+        } else {
+            cur_idx -= num_clusters;
+            if (next_idx < num_clusters) {
+                path_iter = group_indexer[cur_idx]->paths_to_clusters_.begin();
+            } else {
+                path_iter = group_indexer[cur_idx]->paths_to_groups_.begin();
+                next_idx -= num_clusters;
+            }
+        }
+
+        for (int j = 0; j < next_idx; ++j) {
+            ++path_iter;
+        }
+
+        path.insert(path.end(), path_iter->begin(), path_iter->end());
+    }
+    if (tour.back() < num_clusters) {
+        global_viewpoints_pos.push_back(cluster_indexer[tour.back()]->viewpoints_[0].robot_pos_);
+        global_viewpoints_yaws.push_back(cluster_indexer[tour.back()]->viewpoints_[0].yaw_);
+    }
+
+    // Local path
+    std::vector<Eigen::Vector2d> local_path;
+    local_path.push_back(hippo_position_);
+    local_path.insert(local_path.end(), refined_points.begin(), refined_points.end());
+
+    publishPathplanningStatus(path,
+                              global_viewpoints_pos,
+                              global_viewpoints_yaws,
+                              local_path,
+                              refined_points,
+                              refined_yaws);
+
+    // High variance groups
+    std::vector<Eigen::Vector2d> filtered_positions;
+    std::vector<Eigen::Vector2d> group_centers;
+    for (const auto& group : groups_) {
+        filtered_positions.insert(filtered_positions.end(), group.points_.begin(), group.points_.end());
+        group_centers.push_back(group.center_);
+    }
+
+    publishGroupStatus(filtered_positions, group_centers);
+
+    // Publish info
+
+    // Update times
+
+    std_msgs::msg::Float64 data_acquire_time_msg;
+    data_acquire_time_msg.data = t_data_acquire;
+    publisher_data_acquire_time_->publish(data_acquire_time_msg);
+
+    std_msgs::msg::Float64 frontier_update_time_msg;
+    frontier_update_time_msg.data = t_frontier_update;
+    publisher_frontier_update_time_->publish(frontier_update_time_msg);
+
+    std_msgs::msg::Float64 cost_matrix_time_msg;
+    cost_matrix_time_msg.data = t_cost_matrix;
+    publisher_cost_matrix_time_->publish(cost_matrix_time_msg);
+
+    std_msgs::msg::Float64 global_tour_time_msg;
+    global_tour_time_msg.data = t_global_tour;
+    publisher_global_tour_time_->publish(global_tour_time_msg);
+
+    std_msgs::msg::Float64 refinement_time_msg;
+    refinement_time_msg.data = t_local_refine;
+    publisher_refinement_time_->publish(refinement_time_msg);
+
     // RCLCPP_INFO(this->get_logger(), "Publishing latest frontier and path planning info.");
 
     // Frontier info
@@ -1579,8 +1830,6 @@ void PathPlanningManager::publishRvizAndInfo() {
     }
     RCLCPP_INFO(this->get_logger(), "%s", removed_info.c_str());
     */
-
-    publishFrontierStatus(frontier_clusters);
 
     // Cost matrix
 
@@ -1610,65 +1859,6 @@ void PathPlanningManager::publishRvizAndInfo() {
     RCLCPP_INFO(this->get_logger(), "Global tour: [%s]", tour_result.c_str());
     */
 
-    /*
-    // Get the path connecting the viewpoints in the tour
-    std::vector<std::list<FrontierCluster>::iterator> indexer;
-    for (auto it = frontier_clusters.begin(); it != frontier_clusters.end(); ++it)
-        indexer.push_back(it);
-
-    std::vector<Eigen::Vector2d> path;
-    std::vector<Eigen::Vector2d> global_viewpoints_pos;
-    std::vector<double> global_viewpoints_yaws;
-    path.push_back(hippo_position_);
-    
-    for (int i = 0; i < tour.size() - 1; ++i) {
-        // Move to path to next cluster
-        auto path_iter = indexer[tour[i]]->paths_.begin();
-        int next_idx = tour[i + 1];
-        for (int j = 0; j < next_idx; ++j) {
-            ++path_iter;
-        }
-        path.insert(path.end(), path_iter->begin(), path_iter->end());
-        global_viewpoints_pos.push_back(indexer[tour[i]]->viewpoints_[0].robot_pos_);
-        global_viewpoints_yaws.push_back(indexer[tour[i]]->viewpoints_[0].yaw_);
-    }
-    global_viewpoints_pos.push_back(indexer[tour.back()]->viewpoints_[0].robot_pos_);
-    global_viewpoints_yaws.push_back(indexer[tour.back()]->viewpoints_[0].yaw_);
-
-    // Local path
-    std::vector<Eigen::Vector2d> local_path;
-    local_path.push_back(hippo_position_);
-    local_path.insert(local_path.end(), refined_points.begin(), refined_points.end());
-
-    publishPathplanningStatus(path,
-                              global_viewpoints_pos,
-                              global_viewpoints_yaws,
-                              local_path,
-                              refined_points,
-                              refined_yaws);
-    */
-
-    // Update times
-
-    std_msgs::msg::Float64 data_acquire_time_msg;
-    data_acquire_time_msg.data = t_data_acquire;
-    publisher_data_acquire_time_->publish(data_acquire_time_msg);
-
-    std_msgs::msg::Float64 frontier_update_time_msg;
-    frontier_update_time_msg.data = t_frontier_update;
-    publisher_frontier_update_time_->publish(frontier_update_time_msg);
-
-    std_msgs::msg::Float64 cost_matrix_time_msg;
-    cost_matrix_time_msg.data = t_cost_matrix;
-    publisher_cost_matrix_time_->publish(cost_matrix_time_msg);
-
-    std_msgs::msg::Float64 global_tour_time_msg;
-    global_tour_time_msg.data = t_global_tour;
-    publisher_global_tour_time_->publish(global_tour_time_msg);
-
-    std_msgs::msg::Float64 refinement_time_msg;
-    refinement_time_msg.data = t_local_refine;
-    publisher_refinement_time_->publish(refinement_time_msg);
 }
 
 void PathPlanningManager::publishFrontierStatus(const std::list<FrontierCluster> & frontier_clusters,
@@ -1719,13 +1909,37 @@ void PathPlanningManager::publishFrontierStatus(const std::list<FrontierCluster>
     publisher_fov_->publish(marker_fov);
 }
 
+void PathPlanningManager::publishGroupStatus(const std::vector<Eigen::Vector2d>& filtered_positions,
+                                             const std::vector<Eigen::Vector2d>& group_centers,
+                                             bool empty) {
+    visualization_msgs::msg::Marker marker_high_var_poses;
+    visualization_msgs::msg::Marker marker_grouped_positions;
+
+    marker_high_var_poses.ns = "high_var_poses";
+    marker_grouped_positions.ns = "grouped_positions";
+
+    marker_high_var_poses.header.frame_id = "map";
+    marker_high_var_poses.header.stamp = this->now();
+    marker_grouped_positions.header = marker_high_var_poses.header;
+
+    if (empty) {
+        marker_high_var_poses.action = visualization_msgs::msg::Marker::DELETEALL;
+        marker_grouped_positions.action = visualization_msgs::msg::Marker::DELETEALL;
+    } else {
+        vis_utils_->drawPositions(marker_high_var_poses, filtered_positions, 0.05, {0.0, 1.0, 0.0});
+        vis_utils_->drawPositions(marker_grouped_positions, group_centers, 0.1, {1.0, 0.0, 0.0});
+    }
+    
+    publisher_high_var_poses_->publish(marker_high_var_poses);
+    publisher_grouped_positions_->publish(marker_grouped_positions);
+}
+
 void PathPlanningManager::publishPathplanningStatus(const std::vector<Eigen::Vector2d>& global_path,
                                                     const std::vector<Eigen::Vector2d>& global_viewpoints_pos,
                                                     const std::vector<double>& global_viewpoints_yaws,
                                                     const std::vector<Eigen::Vector2d>& refined_path,
                                                     const std::vector<Eigen::Vector2d>& refined_viewpoints_pos,
-                                                    const std::vector<double>& refined_viewpoints_yaws,
-                                                    bool empty) {
+                                                    const std::vector<double>& refined_viewpoints_yaws) {
     // Draw the global path, the robot at the next viewpoint, and the local path in RViz
     visualization_msgs::msg::Marker marker_global_path;
     visualization_msgs::msg::MarkerArray marker_global_viewpoints;
@@ -1737,45 +1951,50 @@ void PathPlanningManager::publishPathplanningStatus(const std::vector<Eigen::Vec
     marker_local_path.header = marker_global_path.header;
 
     std::vector<double> global_viewpoints_color = {0.0, 0.0, 1.0};
-    std::vector<double> refined_viewpoints_color = {0.0, 1.0, 0.0};  
+    std::vector<double> refined_viewpoints_color = {0.0, 1.0, 0.0};
 
-    if (empty) {
-        marker_global_path.action = visualization_msgs::msg::Marker::DELETEALL;
-        marker_local_path.action = visualization_msgs::msg::Marker::DELETEALL;
+    // Clear previous markers
+    marker_global_path.action = visualization_msgs::msg::Marker::DELETEALL;
+    marker_local_path.action = visualization_msgs::msg::Marker::DELETEALL;
 
-        visualization_msgs::msg::Marker delete_marker;
-        delete_marker.ns = "global_viewpoints";
-        delete_marker.action = visualization_msgs::msg::Marker::DELETEALL;
-        delete_marker.header.frame_id = "map";
-        delete_marker.header.stamp = this->now();
-        marker_global_viewpoints.markers.push_back(delete_marker);
+    visualization_msgs::msg::Marker delete_marker;
+    delete_marker.ns = "global_viewpoints";
+    delete_marker.action = visualization_msgs::msg::Marker::DELETEALL;
+    delete_marker.header.frame_id = "map";
+    delete_marker.header.stamp = this->now();
+    marker_global_viewpoints.markers.push_back(delete_marker);
 
-        visualization_msgs::msg::Marker delete_marker_refined;
-        delete_marker_refined.ns = "refined_viewpoints";
-        delete_marker_refined.action = visualization_msgs::msg::Marker::DELETEALL;
-        delete_marker_refined.header.frame_id = "map";
-        delete_marker_refined.header.stamp = this->now();
-        marker_refined_viewpoints.markers.push_back(delete_marker_refined);
-    } else {
-        vis_utils_->drawPath(marker_global_path, global_path);
-        vis_utils_->drawViewpoints(marker_global_viewpoints,
-                                   global_viewpoints_pos,
-                                   global_viewpoints_yaws,
-                                   global_viewpoints_color);
-        for (auto& marker : marker_global_viewpoints.markers) {
-            marker.header.frame_id = "map";
-            marker.header.stamp = this->now();
-        }
-        vis_utils_->drawPath(marker_local_path, refined_path);
-        vis_utils_->drawViewpoints(marker_refined_viewpoints,
-                                   refined_viewpoints_pos,
-                                   refined_viewpoints_yaws,
-                                   refined_viewpoints_color,
-                                   "refined_viewpoints");
-        for (auto& marker : marker_refined_viewpoints.markers) {
-            marker.header.frame_id = "map";
-            marker.header.stamp = this->now();
-        }
+    visualization_msgs::msg::Marker delete_marker_refined;
+    delete_marker_refined.ns = "refined_viewpoints";
+    delete_marker_refined.action = visualization_msgs::msg::Marker::DELETEALL;
+    delete_marker_refined.header.frame_id = "map";
+    delete_marker_refined.header.stamp = this->now();
+    marker_refined_viewpoints.markers.push_back(delete_marker_refined);
+
+    publisher_global_path_->publish(marker_global_path);
+    publisher_global_viewpoints_->publish(marker_global_viewpoints);
+    publisher_local_path_->publish(marker_local_path);
+    publisher_refined_viewpoints_->publish(marker_refined_viewpoints);
+
+    // Draw new markers
+    vis_utils_->drawPath(marker_global_path, global_path);
+    vis_utils_->drawViewpoints(marker_global_viewpoints,
+                                global_viewpoints_pos,
+                                global_viewpoints_yaws,
+                                global_viewpoints_color);
+    for (auto& marker : marker_global_viewpoints.markers) {
+        marker.header.frame_id = "map";
+        marker.header.stamp = this->now();
+    }
+    vis_utils_->drawPath(marker_local_path, refined_path);
+    vis_utils_->drawViewpoints(marker_refined_viewpoints,
+                                refined_viewpoints_pos,
+                                refined_viewpoints_yaws,
+                                refined_viewpoints_color,
+                                "refined_viewpoints");
+    for (auto& marker : marker_refined_viewpoints.markers) {
+        marker.header.frame_id = "map";
+        marker.header.stamp = this->now();
     }
 
     publisher_global_path_->publish(marker_global_path);
@@ -1784,24 +2003,32 @@ void PathPlanningManager::publishPathplanningStatus(const std::vector<Eigen::Vec
     publisher_refined_viewpoints_->publish(marker_refined_viewpoints);
 }
 
-void PathPlanningManager::publishEmptyMarkers() {
+void PathPlanningManager::publishFrontierStatusEmpty() {
     std::list<FrontierCluster> frontier_clusters;
+    bool empty = true;
+    publishFrontierStatus(frontier_clusters, empty);
+}
+
+void PathPlanningManager::publishGroupStatusEmpty() {
+    std::vector<Eigen::Vector2d> filtered_positions;
+    std::vector<Eigen::Vector2d> group_centers;
+    bool empty = true;
+    publishGroupStatus(filtered_positions, group_centers, empty);
+}
+
+void PathPlanningManager::publishPathplanningStatusEmpty() {
     std::vector<Eigen::Vector2d> global_path;
     std::vector<Eigen::Vector2d> global_viewpoints_pos;
     std::vector<double> global_viewpoints_yaws;
     std::vector<Eigen::Vector2d> refined_path;
     std::vector<Eigen::Vector2d> refined_viewpoints_pos;
     std::vector<double> refined_viewpoints_yaws;
-    bool empty = true;
-
-    publishFrontierStatus(frontier_clusters, empty);
     publishPathplanningStatus(global_path,
                               global_viewpoints_pos,
                               global_viewpoints_yaws,
                               refined_path,
                               refined_viewpoints_pos,
-                              refined_viewpoints_yaws,
-                              empty);
+                              refined_viewpoints_yaws);
 }
 
 bool PathPlanningManager::haveOverlap(const Eigen::Vector2d& bmin1, const Eigen::Vector2d& bmax1,

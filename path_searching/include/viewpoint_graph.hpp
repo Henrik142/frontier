@@ -17,10 +17,6 @@ public:
   ~BaseNode() {
   }
 
-  virtual void print() {
-    std::cout << "Base node" << std::endl;
-  }
-
   int id_;
   bool closed_;
   double g_value_;
@@ -28,20 +24,11 @@ public:
 
 class ViewNode : public BaseNode {
 public:
-  typedef std::shared_ptr<ViewNode> Ptr;
+  using Ptr = std::shared_ptr<ViewNode>;
   ViewNode(const Eigen::Vector2d& p, const double& y);
   ViewNode() {
   }
   ~ViewNode() {
-  }
-
-  virtual void print() {
-    std::cout << "View node" << yaw_ << std::endl;
-  }
-
-  void printNeighbors() {
-    for (auto v : neighbors_)
-      v->print();
   }
 
   double costTo(const ViewNode::Ptr& node);

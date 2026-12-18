@@ -28,14 +28,14 @@
 #include "planning_maps.hpp"
 #include "raycast.hpp"
 #include "frontiers.hpp"
-#include "viewpoint_graph.hpp"
 #include "visualization_utils.hpp"
 #include "perception_utils.hpp"
 #include "astar.hpp"
+#include "target_graph.hpp"
 #include "dijkstra_search.hpp"
 #include "lkh_tsp_solver/lkh_interface.h"
 
-enum EXPL_RESULT { WAITING_FOR_INIT, NO_FRONTIER, NO_TOUR, FAIL, SUCCEED };
+enum EXPL_RESULT { WAITING_FOR_INIT, NO_TARGET, NO_TOUR, FAIL, SUCCEED };
 
 // Group of points with high variance in the field belief.
 // These groups serve as additional targets in the path planning, next to the frontier clusters.
@@ -87,6 +87,14 @@ private:
     void pathPlanningInit();
     int pathPlanningCallback();
     void findGlobalTour(std::vector<int> & tour, const Eigen::MatrixXd & cost_mat);
+    void getRefinementPoints(const Eigen::Vector2d& hippo_position,
+                             const double& hippo_yaw,
+                             const std::vector<int>& refined_ids,
+                             const std::vector<int>& refined_cluster_ids,
+                             const std::vector<int>& refined_group_ids,
+                             const int& num_clusters,
+                             std::vector<std::vector<Eigen::Vector2d>>& n_points,
+                             std::vector<std::vector<double>>& n_yaws);
     void refineLocalTour(const Eigen::Vector2d& cur_pos,
                          const Eigen::Vector2d& cur_vel,
                          const double& cur_yaw,
@@ -127,14 +135,18 @@ private:
     void publishRvizAndInfo();
     void publishFrontierStatus(const std::list<FrontierCluster> & frontier_clusters,
                                bool empty = false);
+    void publishGroupStatus(const std::vector<Eigen::Vector2d>& filtered_positions,
+                            const std::vector<Eigen::Vector2d>& group_centers,
+                            bool empty = false);
     void publishPathplanningStatus(const std::vector<Eigen::Vector2d>& global_path,
                                    const std::vector<Eigen::Vector2d>& global_viewpoints_pos,
                                    const std::vector<double>& global_viewpoints_yaws,
                                    const std::vector<Eigen::Vector2d>& refined_path,
                                    const std::vector<Eigen::Vector2d>& refined_viewpoints_pos,
-                                   const std::vector<double>& refined_viewpoints_yaws,
-                                   bool empty = false);
-    void publishEmptyMarkers();
+                                   const std::vector<double>& refined_viewpoints_yaws);
+    void publishFrontierStatusEmpty();
+    void publishGroupStatusEmpty();
+    void publishPathplanningStatusEmpty();
 
     bool haveOverlap(const Eigen::Vector2d& bmin1, const Eigen::Vector2d& bmax1,
                      const Eigen::Vector2d& bmin2, const Eigen::Vector2d& bmax2);
@@ -204,12 +216,13 @@ private:
     // Flag to enable local tour refinement
     bool refine_local_;
 
-    // Max. number and max. distance from robot of clusters to consider in refinement
-    int refine_num_clusters_;
+    // Max. number and max. distance from robot of clusters/groups to consider in refinement
+    int refine_num_targets_;
     double refine_radius_;
-    // Number of viewpoints to consider for each cluster and the
-    // maximum decay factor for refinement
-    int refine_num_viewpoints_, refine_num_viewpoints_first_;
+    // Number of viewpoints/high variance points to consider for each cluster 
+    int refine_num_points_, refine_num_points_first_;
+    // maximum decay factor for refinement of cluster viewpoints
+    // i.e. the minimum fraction of visible frontier cells for a viewpoint to be considered
     double refine_max_decay_;
 
     // Flag to decide if the scalar field should be considered in path planning
@@ -217,16 +230,14 @@ private:
 
     // Update rate of the group update loop (in milliseconds)
     int group_update_rate_ms_;
-
     // Resolution for querying the scalar field
     double field_query_res_;
-
     // Size of the request box for querying the scalar field
     double field_query_box_size_;
-
     // Variance threshold for filtering queried positions
     double variance_thresh_;
-
+    // Minimum number of positions required to form a group
+    int min_group_size_;
     // Radius for grouping positions based on the scalar field
     double field_group_radius_;
 
@@ -251,19 +262,6 @@ private:
     std::shared_ptr<PlanningMaps> planning_maps_;
     std::shared_ptr<const Map> most_recent_map_;
     std::shared_ptr<std::atomic_bool> map_ready_;
-
-    // Data for info and visualization
-    std::list<FrontierCluster> frontier_clusters_;
-    std::vector<int> removed_cluster_ids_;
-    Eigen::MatrixXd cost_mat_;
-    std::vector<int> tour_;
-    std::vector<Eigen::Vector2d> refined_points_;
-    std::vector<double> refined_yaws_;
-    double t_data_acquire_,
-           t_frontier_update_,
-           t_cost_matrix_,
-           t_global_tour_,
-           t_local_refine_;
     
     // Robot state
     Eigen::Vector2d hippo_position_;
@@ -276,20 +274,35 @@ private:
     // List of currently active high variance groups
     std::list<HighVarGroup> groups_;
 
+    // List of IDs of removed high variance groups
+    std::vector<int> removed_groups_;
+
     // Stores an iterator to the first newly added group in the list of active groups.
     // Every group before this iterator is considered an old group,
     // and every group from this iterator onwards is considered a new group.
-    std::list<HighVarGroup>::iterator first_new_group_;
+    std::list<HighVarGroup>::iterator first_new_group_ = groups_.end();
 
     // Last positions that were queried for the scalar field
     std::vector<Eigen::Vector2d> queried_positions_;
 
     // Request box for querying the scalar field
     Eigen::Vector2d request_box_min_ = Eigen::Vector2d::Zero();
-    Eigen::Vector2d request_box_max_ = Eigen::Vector2d::Zero();
+    Eigen::Vector2d request_box_max_ = Eigen::Vector2d::Zero();    
 
-    // List of IDs of removed high variance groups
-    std::vector<int> removed_groups_;
+    // Data for info and visualization
+    std::list<FrontierCluster> frontier_clusters_info_;
+    std::vector<int> removed_cluster_ids_info_;
+    std::list<HighVarGroup> groups_info_;
+    Eigen::MatrixXd cost_mat_info_;
+    std::vector<int> tour_info_;
+    std::vector<Eigen::Vector2d> refined_points_info_;
+    std::vector<double> refined_yaws_info_;
+    std::vector<std::vector<Eigen::Vector2d>> paths_robot_info_;
+    double t_data_acquire_,
+           t_frontier_update_,
+           t_cost_matrix_,
+           t_global_tour_,
+           t_local_refine_;
 
     // Time values
     double frontier_max_time_ = 0.0;
